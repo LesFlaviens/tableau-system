@@ -1,11 +1,4 @@
 
-
-
-
-
-
-
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -435,6 +428,7 @@ function ichefSecurityRateLimitForPath(pathname,req){
     if(p === '/api/ichef/control/v320/events'){
         return {limit:120,windowMs:60_000,blockMs:5*60_000};
     }
+    if(p === '/api/rh/time-control/v329') return {limit:30,windowMs:60_000,blockMs:5*60_000};
     if(p === '/api/rh/planning/session'){
         return {limit:12,windowMs:60_000,blockMs:5*60_000};
     }
@@ -37295,6 +37289,40 @@ app.post('/api/rh/planning/premium/config-v309',async(req,res)=>{
  }catch(error){console.error('[iCHEF V309 CONFIG WRITE]',error);return res.status(500).json({success:false,error:'Enregistrement configuration indisponible.'});}
 });
 
+// TIME CONTROL V329 — lecture uniquement, session Direction existante.
+app.get('/api/rh/time-control/v329', async (req,res)=>{
+ res.setHeader('Cache-Control','no-store, private');
+ try {
+  const auth=await ichefLoadRhPlanningManagerSession(req);
+  if(!auth.ok)return res.status(401).json({success:false,error:auth.error});
+  const state=await AppState.findOne({tenantID:auth.tenantID},{'activeOrders.STAFF_ACCESS':1,'activeOrders.DIRECTORY_MASTER':1,'activeOrders.TIMESHEETS_MASTER':1,'activeOrders.RH_TIMESHEET_REAL':1,'activeOrders.RH_CHANGE_HISTORY':1,'activeOrders.PUNCHES_MASTER':1}).lean();
+  if(!state)return res.status(404).json({success:false,error:'Données RH indisponibles.'});
+  const o=state.activeOrders||{}, plan=o.TIMESHEETS_MASTER?.data||{}, real=o.RH_TIMESHEET_REAL?.data?.months||{}, now=Date.now();
+  const dates=Array.from({length:30},(_,i)=>{const d=new Date(now);d.setDate(d.getDate()-30+i);return ichefRhDateParts(d.getTime());});
+  const punches=Array.isArray(o.PUNCHES_MASTER?.data)?o.PUNCHES_MASTER.data:[], latest=new Map();
+  for(const p of punches){const t=Number(p?.timestamp), id=String(p?.staffId||'');if(id&&Number.isFinite(t)&&t<=now&&t>Number(latest.get(id)?.timestamp||0))latest.set(id,p);}
+  const history=Array.isArray(o.RH_CHANGE_HISTORY?.data)?o.RH_CHANGE_HISTORY.data:[];
+  const staff=ichefPremiumRhStaffList(state), rows=[];
+  for(const s of staff){
+   const p=latest.get(s.id), present=String(p?.type||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase()==='ENTREE'&&now-Number(p.timestamp)<18*3600000;
+   const days=dates.map(d=>{
+    const planned=plan?.[d.month]?.[s.id]?.[Number(d.day)]??plan?.[d.month]?.[s.id]?.[d.day];
+    const actual=real?.[d.month]?.staff?.[s.id]?.days?.[d.day]??real?.[d.month]?.staff?.[s.id]?.days?.[Number(d.day)];
+    const ph=planned?Math.round(ichefStaffRhPlanningHours(planned)*60):null;
+    const ah=actual&&Number.isFinite(Number(actual.workedHours))?Math.round(Number(actual.workedHours)*60):null;
+    const raw=actual&&Number.isFinite(Number(actual.rawWorkedHours))?Math.round(Number(actual.rawWorkedHours)*60):null;
+    const anomalies=Array.isArray(actual?.anomalies)?actual.anomalies.map(a=>String(a?.label||a?.code||'À vérifier').slice(0,150)):[];
+    const delta=ph!==null&&ah!==null?ah-ph:null;
+    return {date:d.date,planned:ph,actual:ah,raw,delta,anomalies,corrected:!!actual?.correction,missing:ph>0&&ah===null};
+   });
+   const summarize=ds=>({planned:ds.reduce((a,d)=>a+(d.planned||0),0),actual:ds.reduce((a,d)=>a+(d.actual||0),0),positive:ds.reduce((a,d)=>a+Math.max(0,d.delta||0),0),comparable:ds.filter(d=>d.delta!==null).length,missing:ds.filter(d=>d.missing).length,repeat:ds.filter(d=>d.delta>0).length,alerts:ds.filter(d=>d.delta>15||d.missing||d.anomalies.length).length});
+   rows.push({id:s.id,name:s.name,dept:s.dept,present,days,week:summarize(days.slice(-7)),month:summarize(days)});
+  }
+  const corrections=history.filter(h=>h?.type==='TIMESHEET_CORRECTION'&&String(h.date||'')>=dates[0].date).slice(-100).reverse().map(h=>({date:String(h.date||''),name:String(h.staffName||''),actor:String(h.actor||''),reason:String(h.reason||'').slice(0,500),before:Number(h.previousWorkedHours),after:Number(h.correctedWorkedHours)}));
+  return res.json({success:true,rows,corrections,from:dates[0].date,to:dates.at(-1).date,serverTime:new Date(now).toISOString(),dateBasis:'Fuseau historique du serveur RH'});
+ }catch(e){console.error('[TIME CONTROL V329]',e);return res.status(500).json({success:false,error:'Analyse RH indisponible.'});}
+});
+
 app.get('/api/rh/planning/premium/state', async(req,res)=>{
     res.setHeader('Cache-Control','no-store, private');
     try {
@@ -40154,11 +40182,3 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
-
-
-
-
-
-
-
-
