@@ -8,6 +8,12 @@
 
 
 
+
+
+
+
+
+
 /* iCHEF RH V266 - modules historiques conservés, ordre original de chargement. */
 
 ;
@@ -21175,3 +21181,26 @@ window.__ICHEF_RH_BUILD__='RH-V240-AUTO-STYLE-SELF-HEAL';
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});
  else start();
 })();
+
+;
+/* TIME CONTROL V329 — extension isolée, aucune écriture métier. */
+(()=>{'use strict';
+ let panel, timer, generation=0, report=null, period=7, busy=false;
+ const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
+ const fmt=n=>n===null?'—':`${n<0?'−':''}${Math.floor(Math.abs(n)/60)}h${String(Math.abs(n)%60).padStart(2,'0')}`;
+ const button=(text,fn)=>{const b=el('button',text);b.type='button';b.addEventListener('click',fn);return b;};
+ function close(){generation++;clearInterval(timer);busy=false;report=null;if(panel){panel.remove();panel=null;}}
+ function render(){if(!panel||!report)return;const target=panel.querySelector('[data-tc-body]');target.replaceChildren();const rows=report.rows||[], key=period===7?'week':'month';
+ const cards=el('div',undefined,'tc-cards');for(const [label,value] of [['Présences estimées',rows.filter(r=>r.present).length],['Situations à vérifier',rows.filter(r=>r[key].alerts||r[key].repeat>=3).length],['Écarts positifs cumulés',fmt(rows.reduce((a,r)=>a+r[key].positive,0))],['Jours sans relevé',rows.reduce((a,r)=>a+r[key].missing,0)]]){const c=el('article');c.append(el('small',label),el('strong',String(value)));cards.append(c);}target.append(cards);
+ const grid=el('div',undefined,'tc-grid'), left=el('section',undefined,'tc-card'),right=el('section',undefined,'tc-card');left.append(el('h2','Écarts par collaborateur · '+period+' jours'));const wrap=el('div',undefined,'tc-tablewrap'),table=el('table'),head=el('tr');for(const h of ['Collaborateur','Prévu','Relevé','Écarts +','Vigilance'])head.append(el('th',h));const th=el('thead');th.append(head);table.append(th);const body=el('tbody');
+ for(const r of rows){const v=r[key], days=r.days.slice(-period), priority=days.some(d=>d.delta>30), check=v.alerts>0, watch=v.repeat>=3||days.some(d=>d.delta>10);const label=priority?'Prioritaire':check?'À vérifier':watch?'Vigilance':v.comparable?'Sans écart notable':'Données insuffisantes';const tr=el('tr');for(const val of [r.name,fmt(v.planned),fmt(v.actual),fmt(v.positive)])tr.append(el('td',val));const td=el('td');td.append(el('span',label,priority?'tc-red':check||watch?'tc-amber':'tc-muted'));tr.append(td);tr.tabIndex=0;const expand=()=>{detail.replaceChildren(el('h2',r.name+' · détail'));for(const d of days.filter(d=>d.planned!==null||d.actual!==null)){detail.append(el('p',`${d.date} · prévu ${fmt(d.planned)} · relevé ${fmt(d.actual)} · brut ${fmt(d.raw)} · écart ${fmt(d.delta)}${d.missing?' · relevé absent':''}${d.corrected?' · corrigé':''}${d.anomalies.length?' · '+d.anomalies.join(', '):''}`));}};tr.addEventListener('click',expand);tr.addEventListener('keydown',e=>{if(e.key==='Enter')expand();});body.append(tr);}table.append(body);wrap.append(table);left.append(wrap);if(!rows.length)left.append(el('p','Aucun collaborateur disponible.'));
+ right.append(el('h2','Écarts positifs · tendance'));const bars=el('div',undefined,'tc-bars');const daily=new Map();for(const r of rows)for(const d of r.days.slice(-7))daily.set(d.date,(daily.get(d.date)||0)+Math.max(0,d.delta||0));const max=Math.max(1,...daily.values());for(const [date,n] of daily){const line=el('div',undefined,'tc-bar');const track=el('i');const fill=el('b');fill.style.width=`${100*n/max}%`;track.append(fill);line.append(el('small',date.slice(5)),track,el('span',fmt(n)));bars.append(line);}right.append(bars,el('h2','Corrections récentes'));const list=el('div',undefined,'tc-history');for(const c of report.corrections.slice(0,8))list.append(el('p',`${c.date} · ${c.name} · ${c.before}h → ${c.after}h · ${c.actor} · ${c.reason}`));if(!report.corrections.length)list.append(el('p','Aucune correction disponible.'));right.append(list);grid.append(left,right);target.append(grid);const detail=el('section',undefined,'tc-card tc-detail');detail.append(el('h2','Détail journalier'),el('p','Sélectionnez un collaborateur.'));target.append(detail,el('p','Analyse indicative des journées terminées (hors aujourd’hui). Les relevés manquants ne sont pas assimilés à zéro heure travaillée. Aucun écart ne prouve une fraude. '+report.dateBasis+'.','tc-note'));}
+ async function refresh(){if(!panel||busy)return;if(!getRhDirectionAuthPin()){close();return;}busy=true;const g=generation, status=panel.querySelector('[data-tc-status]');status.textContent='Synchronisation…';try{const pin=getRhDirectionAuthPin(), device=RH_DEVICE_ID, tenant=tenantID_JS;const base=SERVER_URL_JS;const a=await fetch(base+'/api/rh/planning/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tenantID:tenant,pin,deviceId:device}),cache:'no-store'});const auth=await a.json();if(!a.ok||!auth.accessToken)throw Error(auth.error||'Accès refusé');const r=await fetch(base+'/api/rh/time-control/v329?tenantID='+encodeURIComponent(tenant),{headers:{Authorization:'Bearer '+auth.accessToken,'X-iCHEF-Device':device},cache:'no-store'});const data=await r.json();if(!r.ok||!data.success)throw Error(data.error||'Lecture impossible');if(g!==generation||!panel)return;report=data;render();status.textContent='Synchronisé · '+new Date(data.serverTime).toLocaleTimeString('fr-FR');}catch(e){if(g===generation&&panel){report=null;panel.querySelector('[data-tc-body]').replaceChildren(el('p','Données indisponibles : '+e.message));status.textContent='Non synchronisé';}}finally{if(g===generation)busy=false;}}
+ function open(){if(!getRhDirectionAuthPin())return;close();panel=el('div');panel.id='ichef-tc-v329';panel.setAttribute('role','dialog');panel.setAttribute('aria-label','TIME CONTROL');const header=el('header');const brand=el('div',undefined,'tc-brand');const img=el('img');img.src='logo-ichef.png';img.alt='iCHEF OS';brand.append(img,el('h1','TIME CONTROL'));const controls=el('div',undefined,'tc-controls');const status=el('span','Connexion…');status.dataset.tcStatus='';controls.append(status,button('7 jours',()=>{period=7;render();}),button('30 jours',()=>{period=30;render();}),button('Actualiser',refresh),button('?',()=>{const h=panel.querySelector('[data-tc-help]');h.hidden=!h.hidden;}),button('Retour RH',close));header.append(brand,controls);const help=el('section',undefined,'tc-card');help.dataset.tcHelp='';help.hidden=true;help.append(el('h2','Comment ça marche ?'),el('p','TIME CONTROL compare les journées terminées. Plus de 10 min : vigilance ; plus de 15 min : vérification ; plus de 30 min : priorité. Trois journées avec un écart positif déclenchent également une vigilance (réglage initial). Les écarts sont indicatifs, sans suppression ni sanction automatique. Les corrections restent dans le module Heures RH. Les notifications et contestations dédiées ne sont pas encore activées.'));const body=el('main');body.dataset.tcBody='';panel.append(header,help,body);document.body.append(panel);refresh();timer=setInterval(refresh,60000);}
+ function install(){for(const [selector,cls] of [['#rh-v226-sidebar','rh-v226-nav-btn'],['#rh-v236-side','rh-v236-nav'],['#director-hub .rh-cockpit-sidebar','']]){const nav=document.querySelector(selector);if(!nav||nav.querySelector('[data-tc-open]'))continue;const b=button('TIME CONTROL',open);b.className=cls;b.dataset.tcOpen='';const anchor=nav.querySelector('[data-v226-nav="heures"],[data-v236-nav="heures"],button[onclick="openInterface(\'timesheets\')"]');if(anchor)anchor.after(b);else nav.append(b);}if(panel&&!getRhDirectionAuthPin())close();}
+ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&panel)close();});setInterval(install,1200);install();
+})();
+
+
+
+
