@@ -1,4 +1,10 @@
 
+
+
+
+
+
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -22640,11 +22646,11 @@ async function ichefStaffActivationUpdatePin(
     tenantID,
     staffId,
     newPin,
-    additionalAliases=[]
+    additionalAliases=[], preservePin=false
 ){
     const safeTenant=cleanString(tenantID);
     const id=String(staffId||'').trim();
-    if(!safeTenant || !id || !/^\d{4,12}$/.test(String(newPin||'')))return false;
+    if(!safeTenant || !id || (!preservePin && !/^\d{4,12}$/.test(String(newPin||''))))return false;
 
     const wantedIds=new Set(
         [id,...(Array.isArray(additionalAliases)?additionalAliases:[])]
@@ -22700,12 +22706,14 @@ async function ichefStaffActivationUpdatePin(
         if(!key)return false;
         const value=item[key];
         const prefix=`activeOrders.${table}.data.$[${alias}]`;
-        changes[`${prefix}.pin`]=String(newPin);
-        changes[`${prefix}.pinUpdatedAt`]=now;
+        if(!preservePin){
+            changes[`${prefix}.pin`]=String(newPin);
+            changes[`${prefix}.pinUpdatedAt`]=now;
+        }
         changes[`${prefix}.staffActivatedAt`]=now;
         changes[`activeOrders.${table}.updatedAt`]=now;
         arrayFilters.push({[`${alias}.${key}`]:value});
-        selected.push({table,key,value});
+        selected.push({table,key,value,previousPin:String(item.pin||'')});
     }
 
     if(!selected.length)return false;
@@ -22725,12 +22733,12 @@ async function ichefStaffActivationUpdatePin(
         {tenantID:safeTenant},
         {'activeOrders.STAFF_ACCESS.data':1,'activeOrders.DIRECTORY_MASTER.data':1}
     ).lean();
-    const confirmed=selected.every(({table,key,value})=>{
+    const confirmed=selected.every(({table,key,value,previousPin})=>{
         const rows=saved?.activeOrders?.[table]?.data;
         if(!Array.isArray(rows))return false;
         const matched=rows.filter(item=>item?.[key]===value);
         return matched.length===1 &&
-            String(matched[0].pin||'')===String(newPin) &&
+            String(matched[0].pin||'')===(preservePin?previousPin:String(newPin)) &&
             matched[0].staffActivatedAt===now;
     });
     if(!confirmed)return false;
@@ -23723,16 +23731,16 @@ async function ichefStaffPasswordCheckV307(password,row){
 app.post('/api/staff/login',async(req,res,next)=>{
     const tenantID=cleanString(req.body?.tenantID||req.headers?.['x-ichef-tenant']||'');
     if(!ichefStaffPasswordModeV307(tenantID))return next();
-    const enteredId=String(req.body?.staffId||req.body?.id||'').trim();
+    const enteredId=String(req.body?.staffId||req.body?.id||'').trim().toLowerCase();
     const deviceId=String(req.body?.deviceId||req.headers?.['x-ichef-device']||'').trim();
-    if(!enteredId||!deviceId)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'Identifiant ou mot de passe incorrect.'});
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(enteredId)||enteredId.length>120||!deviceId)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'Identifiant ou mot de passe incorrect.'});
     try{
-        const profile=await ichefStaffResolveProfileForReset(tenantID,enteredId);
-        if(!profile)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'Identifiant ou mot de passe incorrect.'});
+        const profile=await ichefStaffResolveProfileForReset(tenantID,enteredId,{emailOnly:true});
+        if(!profile||ichefStaffProfileEmail(profile)!==enteredId)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'E-mail ou mot de passe incorrect.'});
         const staffId=ichefStaffResetCanonicalId(profile);
         const row=await IchefStaffPasswordV307.findOne({tenantID,staffId})
             .select('+salt +hash').lean();
-        if(!row)return next(); // PIN historique : transition sans perte de compte.
+        if(!row)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'E-mail ou mot de passe incorrect. Si nécessaire, utilisez la récupération par e-mail.'});
         const attemptKey='staff-password-v307-'+tenantID+'-'+staffId;
         const attempt=ichefPinAttemptCheck(req,attemptKey,deviceId);
         if(!attempt.ok){
@@ -23753,6 +23761,7 @@ app.post('/api/staff/login',async(req,res,next)=>{
             return res.status(409).json({success:false,code:'STAFF_PASSWORD_PROFILE_MISMATCH',
                 error:'Compte à resynchroniser. Contactez la Direction.'});
         }
+        req.body.staffId=staffId; // Identité canonique pour les contrôles historiques.
         req.body.pin=internalPin;
         delete req.body.password; // Ne pas transmettre le mot de passe au handler PIN historique.
         ichefPinAttemptSuccess(req,attemptKey,deviceId);
@@ -25674,13 +25683,13 @@ function ichefStaffResetCanonicalId(profile={}){
 // Correctif ciblé V299 — PIN oublié : identifiant RH ou adresse de récupération.
 // Aucune modification du login, des sessions, des droits, du PIN ou des autres API.
 // L'identifiant est limité à UN établissement ; les homonymes sont refusés.
-async function ichefStaffResolveProfileForReset(tenantID,loginId){
+async function ichefStaffResolveProfileForReset(tenantID,loginId,options={}){
     const safeTenant=cleanString(tenantID);
     const wanted=String(loginId||'').trim().slice(0,160);
     if(!safeTenant||!wanted)return null;
 
     // Priorité ABSOLUE aux identifiants techniques déjà reconnus par le serveur.
-    const exact=await ichefStaffFindActiveSecurityProfile(safeTenant,wanted);
+    const exact=options.emailOnly ? null : await ichefStaffFindActiveSecurityProfile(safeTenant,wanted);
     // Si STAFF_ACCESS a été explicitement désactivé, une ancienne fiche RH
     // ne doit pas réactiver la récupération du compte par erreur.
     const inactiveAccessMatch=(state,ids)=>{
@@ -25745,6 +25754,7 @@ async function ichefStaffResolveProfileForReset(tenantID,loginId){
     const identityValues=item=>[...technical(item),...human(item)];
     const matches=item=>{
         if(!item)return false;
+        if(options.emailOnly) return ichefStaffProfileEmail({member:item})===wanted.toLowerCase();
         const values=identityValues(item);
         // Correspondance exacte (ID / nom / pseudo) conservée.
         if(values.includes(wantedNormalized))return true;
@@ -26371,12 +26381,13 @@ app.post('/api/staff/pin-reset/confirm',async(req,res)=>{
         )){
             return res.status(401).json({success:false,error:'Profil modifié. Demandez un nouveau code.'});
         }
+        if(passwordRequestedV307 && !/^\d{4,12}$/.test(String(profile.member?.pin||'')))return res.status(409).json({success:false,error:'PIN professionnel à configurer par votre responsable.'});
         const aliases=[
             ...ichefStaffActivationAliases(profile.member||{}),
             ...ichefStaffActivationAliases(profile.directoryEntry||{})
         ];
         const pinSaved=await ichefStaffActivationUpdatePin(
-            claim.tenantID,claim.staffId,newPin,aliases
+            claim.tenantID,claim.staffId,newPin,aliases,passwordRequestedV307
         );
         if(!pinSaved){
             return res.status(409).json({success:false,
@@ -26425,10 +26436,11 @@ app.post('/api/staff/pin-reset/complete',async(req,res)=>{
         if(!claim)return res.status(401).json({success:false,error:'Ce lien est invalide ou a expiré.'});
         const profile=await ichefStaffResolveProfileForReset(claim.tenantID,claim.staffId);
         if(!profile)return res.status(401).json({success:false,error:'Profil collaborateur non disponible.'});
+        if(passwordRequestedV307 && !/^\d{4,12}$/.test(String(profile.member?.pin||'')))return res.status(409).json({success:false,error:'PIN professionnel à configurer par votre responsable.'});
         const aliases=[...ichefStaffActivationAliases(profile.member||{}),
             ...ichefStaffActivationAliases(profile.directoryEntry||{})];
         const pinSaved=await ichefStaffActivationUpdatePin(
-            claim.tenantID,claim.staffId,newPin,aliases
+            claim.tenantID,claim.staffId,newPin,aliases,passwordRequestedV307
         );
         if(!pinSaved)return res.status(409).json({success:false,
             error:'Mot de passe non confirmé. Demandez un nouveau lien.'});
@@ -26939,7 +26951,7 @@ app.post('/api/staff/activation/complete',async(req,res)=>{
                 lockedRow.tenantID,
                 lockedRow.staffId,
                 newPin,
-                activationAliases
+                activationAliases,passwordModeForActivationV307
             );
 
         if(!pinUpdated){
@@ -26951,7 +26963,7 @@ app.post('/api/staff/activation/complete',async(req,res)=>{
         const confirmedLoginProfile=await ichefStaffFindActiveSecurityProfile(
             lockedRow.tenantID,lockedRow.staffId
         );
-        if(!confirmedLoginProfile || String(confirmedLoginProfile.member?.pin||'')!==newPin){
+        if(!confirmedLoginProfile || (passwordModeForActivationV307 ? !/^\d{4,12}$/.test(String(confirmedLoginProfile.member?.pin||'')) : String(confirmedLoginProfile.member?.pin||'')!==newPin)){
             throw new Error('Enregistrement du PIN non confirmé pour le login Staff.');
         }
         if(passwordModeForActivationV307){
@@ -40182,3 +40194,7 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
+
+
+
+
