@@ -21179,17 +21179,39 @@ window.__ICHEF_RH_BUILD__='RH-V240-AUTO-STYLE-SELF-HEAL';
 })();
 
 ;
-/* TIME CONTROL V332 — page indépendante */
-(()=>{'use strict';const button=(text,fn)=>{const b=document.createElement('button');b.type='button';b.textContent=text;b.addEventListener('click',fn);return b;};
+/* TIME CONTROL V338 — entrée unique par menu RH, style natif. */
+(()=>{
+ 'use strict';
  function install(){
- const pin=getRhDirectionAuthPin();
- for(const selector of ['#rh-v226-sidebar','#rh-v236-side','#director-hub .rh-cockpit-sidebar','#rh-v226-topbar','#rh-v236-top','#director-hub .header']){
- const host=document.querySelector(selector);if(!host)continue;
- let b=host.querySelector(':scope > [data-tc-open]');
- if(!b){b=button('TIME CONTROL',()=>{if(!getRhDirectionAuthPin()){if(typeof showToast==='function')showToast('Connectez-vous en Direction pour ouvrir TIME CONTROL');return;}location.assign('time-control.html?tenantID='+encodeURIComponent(tenantID_JS));});b.className='ichef-tc-entry';b.dataset.tcOpen='';const anchor=host.querySelector('[data-v226-nav="heures"],[data-v236-nav="heures"]');if(anchor)anchor.after(b);else host.append(b);}
- b.hidden=!pin;
- }
- 
+   const authorized=Boolean(getRhDirectionAuthPin());
+   for(const [selector,anchorSelector,navClass] of [
+     ['#rh-v226-sidebar','[data-v226-nav="heures"]','rh-v226-nav-btn'],
+     ['#rh-v236-side','[data-v236-nav="heures"]','rh-v236-nav']
+   ]){
+     const host=document.querySelector(selector);
+     const anchor=host?.querySelector(anchorSelector);
+     if(!anchor)continue;
+     let b=host.querySelector('[data-tc-open]');
+     if(!b){
+       b=document.createElement('button');
+       b.type='button';
+       b.className=navClass+' ichef-tc-entry';
+       b.dataset.tcOpen='';
+       b.title='Ouvrir Time Control — suivi des pointages';
+       b.innerHTML='<span class="ico" aria-hidden="true">◴</span><span>Time Control</span>';
+       b.addEventListener('click',()=>{
+         if(!getRhDirectionAuthPin()){
+           if(typeof showToast==='function')showToast('Connectez-vous en Direction pour ouvrir TIME CONTROL');
+           return;
+         }
+         location.assign('time-control.html?tenantID='+encodeURIComponent(tenantID_JS));
+       });
+       anchor.after(b);
+     }
+     b.hidden=!authorized;
+     if(!authorized)b.style.setProperty('display','none','important');
+     else b.style.removeProperty('display');
+   }
  }
  setInterval(install,1200);install();
 })();
