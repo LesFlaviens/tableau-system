@@ -21183,7 +21183,7 @@ window.__ICHEF_RH_BUILD__='RH-V240-AUTO-STYLE-SELF-HEAL';
 (()=>{'use strict';const button=(text,fn)=>{const b=document.createElement('button');b.type='button';b.textContent=text;b.addEventListener('click',fn);return b;};
  function install(){
  const pin=getRhDirectionAuthPin();
- for(const selector of ['#rh-v226-sidebar','#rh-v236-side','#director-hub .rh-cockpit-sidebar','#rh-v226-topbar','#rh-v236-top','#director-hub .header']){
+ for(const selector of ['#rh-v226-sidebar','#rh-v236-side']){
  const host=document.querySelector(selector);if(!host)continue;
  let b=host.querySelector(':scope > [data-tc-open]');
  if(!b){b=button('TIME CONTROL',()=>{if(!getRhDirectionAuthPin()){if(typeof showToast==='function')showToast('Connectez-vous en Direction pour ouvrir TIME CONTROL');return;}location.assign('time-control.html?tenantID='+encodeURIComponent(tenantID_JS));});b.className='ichef-tc-entry';b.dataset.tcOpen='';const anchor=host.querySelector('[data-v226-nav="heures"],[data-v236-nav="heures"]');if(anchor)anchor.after(b);else host.append(b);}
