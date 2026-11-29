@@ -1,5 +1,6 @@
 
 
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -23724,14 +23725,14 @@ async function ichefStaffPasswordCheckV307(password,row){
 // La connexion existante assure toujours : établissement, compte actif,
 // appareil de confiance, OTP et session. Le nouveau controle intervient AVANT.
 app.post('/api/staff/login',async(req,res,next)=>{
-    const tenantID=cleanString(req.body?.tenantID||req.headers?.['x-ichef-tenant']||'');
-    if(!ichefStaffPasswordModeV307(tenantID))return next();
+    let tenantID='';
     const enteredId=String(req.body?.staffId||req.body?.id||'').trim().toLowerCase();
     const deviceId=String(req.body?.deviceId||req.headers?.['x-ichef-device']||'').trim();
     if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(enteredId)||enteredId.length>120||!deviceId)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'Identifiant ou mot de passe incorrect.'});
     try{
-        const profile=await ichefStaffResolveProfileForReset(tenantID,enteredId,{emailOnly:true});
+        const profile=await ichefStaffResolveUniqueEmailV336(enteredId);
         if(!profile||ichefStaffProfileEmail(profile)!==enteredId)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'E-mail ou mot de passe incorrect.'});
+        tenantID=cleanString(profile.tenant.tenantID);
         const staffId=ichefStaffResetCanonicalId(profile);
         const row=await IchefStaffPasswordV307.findOne({tenantID,staffId})
             .select('+salt +hash').lean();
@@ -23756,6 +23757,8 @@ app.post('/api/staff/login',async(req,res,next)=>{
             return res.status(409).json({success:false,code:'STAFF_PASSWORD_PROFILE_MISMATCH',
                 error:'Compte à resynchroniser. Contactez la Direction.'});
         }
+        req.body.tenantID=tenantID;
+        req.headers['x-ichef-tenant']=tenantID;
         req.body.staffId=staffId; // Identité canonique pour les contrôles historiques.
         req.body.pin=internalPin;
         delete req.body.password; // Ne pas transmettre le mot de passe au handler PIN historique.
@@ -25826,6 +25829,29 @@ async function ichefStaffResolveProfileForReset(tenantID,loginId,options={}){
     };
 }
 
+// V336 — résolution e-mail globale, sans exposer les établissements au navigateur.
+async function ichefStaffResolveUniqueEmailV336(value){
+    const email=String(value||'').trim().toLowerCase();
+    if(email.length>120||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return null;
+    const escaped=email.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const exact=new RegExp('^\\s*'+escaped+'\\s*$','i');
+    const fields=['email','mail','workEmail','personalEmail','emailPro','contactEmail','emailPersonal','emailPersonnel','emailProfessional','emailProfessionnel','contact.email','contact.mail'];
+    const clauses=[];
+    for(const key of ['STAFF_ACCESS','DIRECTORY_MASTER'])for(const field of fields){
+        for(const prefix of ['data.',''])clauses.push({['activeOrders.'+key+'.'+prefix+field]:exact});
+    }
+    const candidates=await AppState.find({$or:clauses},{tenantID:1}).limit(101).lean();
+    if(candidates.length>100)return null;
+    let match=null;
+    for(const tenantID of new Set(candidates.map(row=>cleanString(row.tenantID)).filter(Boolean))){
+        const profile=await ichefStaffResolveProfileForReset(tenantID,email,{emailOnly:true});
+        if(!profile||ichefStaffProfileEmail(profile)!==email)continue;
+        if(match)return null;
+        match=profile;
+    }
+    return match;
+}
+
 function ichefStaffResetMailer(){
     const user=String(process.env.GMAIL_USER||process.env.EMAIL_USER||process.env.SMTP_USER||'').trim();
     const pass=String(process.env.GMAIL_APP_PASSWORD||process.env.EMAIL_APP_PASSWORD||process.env.SMTP_PASS||'').trim();
@@ -26251,9 +26277,9 @@ app.post('/api/staff/pin-reset/code/request',async(req,res)=>{
             : 'Si le compte possède une adresse e-mail RH et n’a pas dépassé cinq demandes aujourd’hui, un code de vérification lui sera envoyé. Au-delà, contactez la Direction.'
     });
     try{
-        const tenantID=cleanString(req.body?.tenantID||req.headers?.['x-ichef-tenant']||'');
-        const staffId=String(req.body?.staffId||'').trim().slice(0,160);
-        if(!tenantID||!staffId){
+        let tenantID='';
+        const staffId=String(req.body?.email||req.body?.staffId||'').trim().toLowerCase();
+        if(staffId.length>120||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(staffId)){
             audit('IDENTIFIANTS_MANQUANTS');
             return generic(newFakeId());
         }
@@ -26280,11 +26306,12 @@ app.post('/api/staff/pin-reset/code/request',async(req,res)=>{
             }
         }
         if(ichefStaffPinTestNoSendLimitV306(tenantID))audit('MODE_TEST_ENVOIS_SANS_QUOTA');
-        const profile=await ichefStaffResolveProfileForReset(tenantID,staffId);
+        const profile=await ichefStaffResolveUniqueEmailV336(staffId);
         if(!profile){
             audit('COMPTE_INTROUVABLE_OU_NON_ACTIF');
             return generic(newFakeId());
         }
+        tenantID=cleanString(profile.tenant.tenantID);
         try{
             const result=await ichefStaffCreatePinResetCode({
                 req,profile,requestedFrom:'SELF_EMAIL_CODE_V214',auditRef:requestRef
@@ -40189,4 +40216,8 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
+
+
+
+
 
