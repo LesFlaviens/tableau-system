@@ -1,38 +1,4 @@
 
-OK MAIS J4AI PAS MIS EN ENCOR A JOUR LES MANIFESTE JE FAIS QUOI POUR PAS ABIMER LE SYTH7ME
-Ne touche pas au manifeste principal manifest.json. Maintenant que tu m'as montré le véritable manifest-staff.json, je constate qu'il est déjà correctement configuré.
-
-Pour éviter d'endommager iCHEF OS, procède de cette manière.
-
-1. Fais une sauvegarde des fichiers actuels
-Avant toute mise à jour, conserve une copie des quatre fichiers.
-
-2. Mets à jour uniquement les fichiers Staff
-Fichier	Action
-manifest.json	🔴 Ne pas modifier
-manifest-staff.json	🟢 Conserver la version actuelle
-sw-staff.js	🟡 Mettre à jour V335
-portail-staff.html	🟡 Mettre à jour V335
-installer-staff.html	🟡 Mettre à jour V335
-server.js	🔴 Ne pas modifier
-rh-core.js	🔴 Ne pas modifier
-sw.js principal	🔴 Ne pas modifier
-3. Fonctions à préserver absolument
-Identification obligatoire par e-mail.
-PIN personnel.
-Sécurité et sessions.
-Activation des collaborateurs.
-Synchronisation RH et Planning.
-Time Control et pointages.
-Notifications Push.
-Connexions entre les modules.
-4. Tester l'installation
-Après la mise à jour, teste sur Chrome, puis sur un véritable téléphone Android, idéalement sur lequel l'application n'a jamais été installée.
-
-Je recommande de conserver ton véritable manifest-staff.json actuel. Il n'est pas nécessaire de modifier ses numéros de version pour que l'installation fonctionne.
-
-Ne remplace donc que les trois fichiers Staff indiqués. La compatibil
-
 'use strict';
 /*
  * iCHEF Staff V232 — Correctif PWA et icones.
