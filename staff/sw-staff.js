@@ -1,10 +1,11 @@
+
 'use strict';
 /*
  * iCHEF Staff V232 — Correctif PWA et icones.
  * Périmètre strict : /portail-staff.html + manifest / icones Staff.
  * Aucun accès aux API, sessions, PIN, invitations, Socket.IO ou autres modules.
  */
-const VERSION = '327';
+const VERSION = '343';
 const CACHE = `ichef-staff-shell-v${VERSION}`;
 const ORIGIN = self.location.origin;
 const APP = '/portail-staff.html';
@@ -116,3 +117,7 @@ self.addEventListener('notificationclick',event=>{
     await self.clients.openWindow('/portail-staff.html');
   })());
 });
+
+
+
+
