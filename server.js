@@ -1,6 +1,8 @@
 
 
 
+
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -20780,21 +20782,7 @@ async function ichefStaffSendActivationEmail({
     // Domaine public fiable ; sur mobile le fragment #activate est pris en
     // charge automatiquement par portail-staff.html, sans exposer le jeton
     // dans la requête HTTP. Ne PAS rediriger vers un domaine arbitraire.
-    let publicStaffOrigin='https://os.ichef.ch';
-    try{
-        const candidate=new URL(String(
-            process.env.ICHEF_PUBLIC_STAFF_URL || 'https://os.ichef.ch'
-        ).trim());
-        const allowedHost=(
-            candidate.hostname==='ichef.ch' ||
-            candidate.hostname.endsWith('.ichef.ch') ||
-            candidate.hostname==='tableau-system.onrender.com'
-        );
-        if(candidate.protocol==='https:' && allowedHost && !candidate.username && !candidate.password){
-            publicStaffOrigin=candidate.origin;
-        }
-    }catch(_){}
-
+    const publicStaffOrigin='https://staff.ichef.ch/staff';
     const link=`${publicStaffOrigin}/portail-staff.html#activate=${encodeURIComponent(token)}`;
     // V294 — La page d'installation est publique, le lien personnel demeure privé.
     const installLink=`${publicStaffOrigin}/installer-staff.html`;
@@ -20978,7 +20966,7 @@ async function ichefStaffAutoInviteV216({tenantID,staffId,origin='AUTO_PIN',req=
         // L'e-mail provient uniquement de la fiche RH serveur.
         const sent=await ichefStaffSendActivationEmail({
             profile,activationCode:code,
-            activationUrl:`https://os.ichef.ch/portail-staff.html#activate=${encodeURIComponent(token)}`,
+            activationUrl:`https://staff.ichef.ch/staff/portail-staff.html#activate=${encodeURIComponent(token)}`,
             expiresAt
         });
         await IchefStaffActivation.updateOne({_id:created._id,revokedAt:null},{
@@ -21004,16 +20992,7 @@ async function ichefStaffAutoInviteV216({tenantID,staffId,origin='AUTO_PIN',req=
 }
 
 function ichefStaffActivationPublicBase(req){
-    const forwarded=String(req?.headers?.['x-forwarded-proto']||'').split(',')[0].trim();
-    const protocol=forwarded || req?.protocol || 'https';
-    const host=String(req?.get?.('host') || req?.headers?.host || '').trim();
-    if(host){
-        return `${protocol}://${host}`.replace(/^http:\/\/(.*\.onrender\.com)$/i,'https://$1');
-    }
-    return String(
-        process.env.ICHEF_PUBLIC_API_URL ||
-        'https://tableau-system.onrender.com'
-    ).replace(/\/$/,'');
+    return 'https://staff.ichef.ch/staff';
 }
 
 
@@ -25830,6 +25809,38 @@ async function ichefStaffResolveProfileForReset(tenantID,loginId,options={}){
 }
 
 // V336 — résolution e-mail globale, sans exposer les établissements au navigateur.
+// V342 : liaison RH / accès par ID canonique exact, jamais par nom, PIN ou code partagé.
+async function ichefStaffResolveEmailCanonicalV342(tenantID,email){
+    const fail=reason=>{console.info('[iCHEF STAFF V342]',reason);return null;};
+    const tenant=await Tenant.findOne({tenantID},{tenantID:1,status:1,archivedAt:1,demoExpiration:1,moduleAccess:1}).lean();
+    if(!ichefStaffTenantEligibleV326(tenant))return fail('ETABLISSEMENT_NON_ELIGIBLE');
+    const state=await AppState.findOne({tenantID},{tenantID:1,'activeOrders.STAFF_ACCESS.data':1,'activeOrders.DIRECTORY_MASTER.data':1}).lean();
+    if(!state)return fail('ETAT_ABSENT');
+    const access=ichefStaffPortalArray(state.activeOrders?.STAFF_ACCESS).filter(Boolean);
+    const directory=ichefStaffPortalArray(state.activeOrders?.DIRECTORY_MASTER).filter(Boolean);
+    const id=row=>ichefStaffActivationTechnicalId(row);
+    const emailOf=row=>ichefStaffProfileEmail({member:row});
+    const hits=[...access,...directory].filter(row=>emailOf(row)===email);
+    if(!hits.length)return fail('EMAIL_CANONIQUE_NON_RECONNU');
+    const ids=new Set(hits.map(id));
+    if(ids.has('')||ids.size!==1)return fail('EMAIL_IDENTITES_DISTINCTES_OU_ID_ABSENT');
+    const staffId=[...ids][0];
+    const aa=access.filter(row=>id(row)===staffId),dd=directory.filter(row=>id(row)===staffId);
+    if(aa.length!==1||dd.length>1)return fail('DOUBLON_ID_OU_ACCES_ABSENT');
+    const member=aa[0],directoryEntry=dd[0]||{};
+    if(member.active===false||directoryEntry.active===false)return fail('COMPTE_INACTIF');
+    if([member,directoryEntry].some(row=>emailOf(row)&&emailOf(row)!==email))return fail('EMAIL_RH_STAFF_DIVERGENT');
+    // Les handlers historiques utilisent encore des alias : refuser tout conflit
+    // susceptible de rediriger une session ou une écriture de mot de passe.
+    const norm=v=>String(v).trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ');
+    const aliases=new Set([...ichefStaffResetIdentityValues(member),...ichefStaffResetIdentityValues(directoryEntry)].map(norm));
+    if([...access,...directory].some(row=>row!==member&&row!==directoryEntry&&ichefStaffResetIdentityValues(row).some(v=>aliases.has(norm(v)))))return fail('ALIAS_TECHNIQUE_EN_CONFLIT');
+    if(!/^\d{4,12}$/.test(String(member.pin??'').trim()))return fail('PIN_PROFESSIONNEL_ABSENT');
+    const profile={tenant,state,member,directoryEntry,canonicalStaffId:staffId,aliases:[...new Set([...ichefStaffActivationAliases(member),...ichefStaffActivationAliases(directoryEntry)])]};
+    console.info('[iCHEF STAFF V342] IDENTITE_CANONIQUE_OK');
+    return profile;
+}
+
 async function ichefStaffResolveUniqueEmailV336(value){
     const email=String(value||'').trim().toLowerCase();
     if(email.length>120||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return null;
@@ -25843,10 +25854,11 @@ async function ichefStaffResolveUniqueEmailV336(value){
     const candidates=await AppState.find({$or:clauses},{tenantID:1}).limit(101).lean();
     if(candidates.length>100)return null;
     let match=null;
+    if(!candidates.length) console.info("[iCHEF STAFF V342] EMAIL_ABSENT_SERVEUR");
     for(const tenantID of new Set(candidates.map(row=>cleanString(row.tenantID)).filter(Boolean))){
-        const profile=await ichefStaffResolveProfileForReset(tenantID,email,{emailOnly:true});
-        if(!profile||ichefStaffProfileEmail(profile)!==email)continue;
-        if(match)return null;
+        const profile=await ichefStaffResolveEmailCanonicalV342(tenantID,email);
+        if(!profile)return null; // Ne jamais ignorer une identité ambiguë dans un autre tenant.
+        if(match){console.info('[iCHEF STAFF V342] EMAIL_MULTI_ETABLISSEMENTS');return null;}
         match=profile;
     }
     return match;
@@ -26097,24 +26109,7 @@ async function ichefStaffCreatePinReset({req,profile,requestedFrom='SELF'}){
                 'SELF'
             ).slice(0,80)
     });
-    const configuredPublicStaffUrl =
-        String(
-            process.env.ICHEF_PUBLIC_STAFF_URL ||
-            'https://os.ichef.ch'
-        ).trim().replace(/\/+$/,'');
-
-    let publicStaffBase = 'https://os.ichef.ch';
-
-    try{
-        const publicUrl = new URL(configuredPublicStaffUrl);
-        const allowedHost =
-            publicUrl.hostname === 'ichef.ch' ||
-            publicUrl.hostname.endsWith('.ichef.ch');
-
-        if(publicUrl.protocol === 'https:' && allowedHost){
-            publicStaffBase = publicUrl.origin;
-        }
-    }catch(_){}
+    const publicStaffBase = 'https://staff.ichef.ch/staff';
 
     // Sécurité V167 : le lien email ne dépend jamais du header Host fourni
     // par le navigateur/proxy. Cela évite toute injection de domaine dans
@@ -40216,8 +40211,5 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
-
-
-
 
 
