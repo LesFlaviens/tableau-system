@@ -1,8 +1,3 @@
-
-
-
-
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -25810,34 +25805,65 @@ async function ichefStaffResolveProfileForReset(tenantID,loginId,options={}){
 
 // V336 — résolution e-mail globale, sans exposer les établissements au navigateur.
 // V342 : liaison RH / accès par ID canonique exact, jamais par nom, PIN ou code partagé.
+// V343 — rapprochement explicite des identités, sans fusion de données MongoDB.
+// STAFF_ACCESS reste canonique pour les mots de passe et les sessions.
+function ichefStaffSelectEmailIdentityV343(access,directory,email){
+    const fail=(reason,extra={})=>({ok:false,reason,extra});
+    const emailOf=row=>ichefStaffProfileEmail({member:row});
+    const primary=row=>ichefStaffActivationTechnicalId(row);
+    const val=(row,field)=>String(row?.[field]??'').trim();
+    const ids=row=>['id','staffId','employeeId','rhId','internalId'].map(f=>val(row,f)).filter(Boolean);
+    const aa=access.filter(row=>emailOf(row)===email);
+    const dd=directory.filter(row=>emailOf(row)===email);
+    const counts={staffEmailMatches:aa.length,rhEmailMatches:dd.length};
+    if(!aa.length&&!dd.length)return fail('EMAIL_CANONIQUE_NON_RECONNU',counts);
+    if(aa.length>1||dd.length>1)return fail('EMAIL_DOUBLON_DANS_UN_REGISTRE',counts);
+    const linked=(member,rh)=>{
+        const a=primary(member),d=primary(rh);
+        if(a&&d&&a===d)return true;
+        // Seuls les identifiants techniques explicitement reliés sont admis.
+        // Pas de rapprochement par email, nom, PIN, matricule ou position.
+        return Boolean(a&&d&&(
+            (val(rh,'staffId')===a && (!val(member,'rhId')||val(member,'rhId')===d)) ||
+            (val(member,'rhId')===d && (!val(rh,'staffId')||val(rh,'staffId')===a)) ||
+            (val(member,'employeeId')&&val(member,'employeeId')===val(rh,'employeeId') &&
+             (!val(member,'rhId')||val(member,'rhId')===d) && (!val(rh,'staffId')||val(rh,'staffId')===a))
+        ));
+    };
+    const accessCandidates=access.filter(row=>aa.includes(row)||dd.some(rh=>linked(row,rh)));
+    if(accessCandidates.length!==1)return fail(accessCandidates.length?'ACCES_AMBIGU':'ACCES_RH_NON_RELIE',{...counts,accessCandidates:accessCandidates.length});
+    const member=accessCandidates[0],staffId=primary(member);
+    if(!staffId||!ids(member).length||ichefStaffResetCanonicalId({member})!==staffId)return fail('ID_STAFF_ABSENT_OU_NON_CANONIQUE',counts);
+    const directoryCandidates=directory.filter(row=>linked(member,row));
+    if(directoryCandidates.length>1)return fail('LIAISON_RH_MULTIPLE',{...counts,rhLinks:directoryCandidates.length});
+    if(dd.length&&directoryCandidates[0]!==dd[0])return fail(!primary(dd[0])?'ID_RH_ABSENT':'IDS_RH_STAFF_NON_RELIES',counts);
+    const directoryEntry=directoryCandidates[0]||{};
+    if(member.active===false||directoryEntry.active===false)return fail('COMPTE_INACTIF',counts);
+    if([member,directoryEntry].some(row=>emailOf(row)&&emailOf(row)!==email))return fail('EMAIL_RH_STAFF_DIVERGENT',counts);
+    const norm=v=>String(v).trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ');
+    const aliases=new Set([...ichefStaffResetIdentityValues(member),...ichefStaffResetIdentityValues(directoryEntry)].map(norm));
+    if([...access,...directory].some(row=>row!==member&&row!==directoryEntry&&ichefStaffResetIdentityValues(row).some(v=>aliases.has(norm(v)))))return fail('ALIAS_TECHNIQUE_EN_CONFLIT',counts);
+    if(!/^\d{4,12}$/.test(String(member.pin??'').trim()))return fail('PIN_PROFESSIONNEL_ABSENT',counts);
+    return {ok:true,member,directoryEntry,staffId,linkedDifferentIds:Boolean(primary(directoryEntry)&&primary(directoryEntry)!==staffId)};
+}
 async function ichefStaffResolveEmailCanonicalV342(tenantID,email){
-    const fail=reason=>{console.info('[iCHEF STAFF V342]',reason);return null;};
+    const fail=(reason,extra={})=>{console.info('[iCHEF STAFF V343]',JSON.stringify({reason,...extra}));return null;};
     const tenant=await Tenant.findOne({tenantID},{tenantID:1,status:1,archivedAt:1,demoExpiration:1,moduleAccess:1}).lean();
     if(!ichefStaffTenantEligibleV326(tenant))return fail('ETABLISSEMENT_NON_ELIGIBLE');
     const state=await AppState.findOne({tenantID},{tenantID:1,'activeOrders.STAFF_ACCESS.data':1,'activeOrders.DIRECTORY_MASTER.data':1}).lean();
     if(!state)return fail('ETAT_ABSENT');
     const access=ichefStaffPortalArray(state.activeOrders?.STAFF_ACCESS).filter(Boolean);
     const directory=ichefStaffPortalArray(state.activeOrders?.DIRECTORY_MASTER).filter(Boolean);
-    const id=row=>ichefStaffActivationTechnicalId(row);
-    const emailOf=row=>ichefStaffProfileEmail({member:row});
-    const hits=[...access,...directory].filter(row=>emailOf(row)===email);
-    if(!hits.length)return fail('EMAIL_CANONIQUE_NON_RECONNU');
-    const ids=new Set(hits.map(id));
-    if(ids.has('')||ids.size!==1)return fail('EMAIL_IDENTITES_DISTINCTES_OU_ID_ABSENT');
-    const staffId=[...ids][0];
-    const aa=access.filter(row=>id(row)===staffId),dd=directory.filter(row=>id(row)===staffId);
-    if(aa.length!==1||dd.length>1)return fail('DOUBLON_ID_OU_ACCES_ABSENT');
-    const member=aa[0],directoryEntry=dd[0]||{};
-    if(member.active===false||directoryEntry.active===false)return fail('COMPTE_INACTIF');
-    if([member,directoryEntry].some(row=>emailOf(row)&&emailOf(row)!==email))return fail('EMAIL_RH_STAFF_DIVERGENT');
-    // Les handlers historiques utilisent encore des alias : refuser tout conflit
-    // susceptible de rediriger une session ou une écriture de mot de passe.
-    const norm=v=>String(v).trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ');
-    const aliases=new Set([...ichefStaffResetIdentityValues(member),...ichefStaffResetIdentityValues(directoryEntry)].map(norm));
-    if([...access,...directory].some(row=>row!==member&&row!==directoryEntry&&ichefStaffResetIdentityValues(row).some(v=>aliases.has(norm(v)))))return fail('ALIAS_TECHNIQUE_EN_CONFLIT');
-    if(!/^\d{4,12}$/.test(String(member.pin??'').trim()))return fail('PIN_PROFESSIONNEL_ABSENT');
+    const selected=ichefStaffSelectEmailIdentityV343(access,directory,email);
+    if(!selected.ok)return fail(selected.reason,selected.extra);
+    const {member,directoryEntry,staffId}=selected;
+    // Les handlers historiques doivent eux aussi retrouver exactement ces lignes.
+    const legacy=await ichefStaffFindActiveSecurityProfile(tenantID,staffId);
+    if(!legacy||ichefStaffActivationTechnicalId(legacy.member)!==staffId ||
+       ichefStaffActivationTechnicalId(legacy.directoryEntry)!==ichefStaffActivationTechnicalId(directoryEntry) ||
+       ichefStaffProfileEmail(legacy)!==email)return fail('RESOLUTION_HISTORIQUE_DIVERGENTE');
     const profile={tenant,state,member,directoryEntry,canonicalStaffId:staffId,aliases:[...new Set([...ichefStaffActivationAliases(member),...ichefStaffActivationAliases(directoryEntry)])]};
-    console.info('[iCHEF STAFF V342] IDENTITE_CANONIQUE_OK');
+    console.info('[iCHEF STAFF V343]',selected.linkedDifferentIds?'LIAISON_EXPLICITE_OK':'IDENTITE_CANONIQUE_OK');
     return profile;
 }
 
@@ -25854,11 +25880,11 @@ async function ichefStaffResolveUniqueEmailV336(value){
     const candidates=await AppState.find({$or:clauses},{tenantID:1}).limit(101).lean();
     if(candidates.length>100)return null;
     let match=null;
-    if(!candidates.length) console.info("[iCHEF STAFF V342] EMAIL_ABSENT_SERVEUR");
+    if(!candidates.length) console.info("[iCHEF STAFF V343] EMAIL_ABSENT_SERVEUR");
     for(const tenantID of new Set(candidates.map(row=>cleanString(row.tenantID)).filter(Boolean))){
         const profile=await ichefStaffResolveEmailCanonicalV342(tenantID,email);
         if(!profile)return null; // Ne jamais ignorer une identité ambiguë dans un autre tenant.
-        if(match){console.info('[iCHEF STAFF V342] EMAIL_MULTI_ETABLISSEMENTS');return null;}
+        if(match){console.info('[iCHEF STAFF V343] EMAIL_MULTI_ETABLISSEMENTS');return null;}
         match=profile;
     }
     return match;
@@ -26518,6 +26544,7 @@ app.post('/api/staff/activation/inspect',async(req,res)=>{
             );
 
         if(!credential.ok){
+            console.info('[iCHEF STAFF ACTIVATION V343] INSPECTION_INVITATION_REFUSEE');
             ichefPinAttemptFailure(
                 req,
                 attemptKey,
@@ -26591,13 +26618,16 @@ app.post('/api/staff/activation/email/request',async(req,res)=>{
         if(!attempt.ok)return res.status(429).json({success:false,error:'Trop de demandes. Réessayez plus tard.'});
         const credential=await ichefStaffActivationLoadCredential(req.body||{});
         if(!credential.ok){
+            console.info('[iCHEF STAFF ACTIVATION V343] INVITATION_OU_PROFIL_REFUSE');
             ichefPinAttemptFailure(req,attemptKey,deviceId);
             return res.status(401).json({success:false,error:'Activation invalide ou expirée.'});
         }
         ichefPinAttemptSuccess(req,attemptKey,deviceId);
         const email=ichefStaffProfileEmail(credential.profile);
+        if(!email)console.info('[iCHEF STAFF ACTIVATION V343] EMAIL_RH_ABSENT');
         if(!email)return res.status(428).json({success:false,code:'STAFF_ACTIVATION_EMAIL_REQUIRED',error:'Adresse e-mail absente de la fiche RH.'});
         const mail=ichefStaffResetMailer();
+        if(!mail)console.info('[iCHEF STAFF ACTIVATION V343] SMTP_NON_CONFIGURE');
         if(!mail)return res.status(503).json({success:false,code:'STAFF_ACTIVATION_SMTP_NOT_CONFIGURED',error:'Messagerie iCHEF SMTP non configurée.'});
         if(Number(credential.row.emailOtpSentCount||0)>=8){
             return res.status(429).json({success:false,code:'STAFF_ACTIVATION_EMAIL_LIMIT',error:'Nombre maximal d’envois atteint. Demandez une nouvelle invitation.'});
@@ -26640,9 +26670,10 @@ app.post('/api/staff/activation/email/request',async(req,res)=>{
         });
         if(saved.matchedCount!==1)throw new Error('Invitation expirée pendant l’envoi.');
         locked=null;
+        console.info('[iCHEF STAFF ACTIVATION V343] SMTP_ACCEPTE');
         return res.json({success:true,sent:true,maskedEmail:ichefStaffMaskEmail(email),expiresAt});
     }catch(error){
-        console.error('[iCHEF Staff activation SMTP V190]',error?.code||error?.message||error);
+        console.error('[iCHEF STAFF ACTIVATION V343] ERREUR_ENVOI',String(error?.code||'SMTP_ERROR').slice(0,80));
         return res.status(503).json({success:false,code:'STAFF_ACTIVATION_EMAIL_SEND_FAILED',error:'Envoi e-mail indisponible. Vérifiez la messagerie iCHEF ou réessayez.'});
     }finally{
         if(locked?._id){
@@ -40211,5 +40242,12 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
+
+
+
+
+
+
+
 
 
