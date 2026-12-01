@@ -7,6 +7,8 @@
 
 
 
+
+
 // V320 — Compatibilité navigation Équipe : bouton Vue globale absent dans le nouveau shell.
 // Correction ciblée : ne jamais faire innerHTML sur un élément manquant. Connexions, sessions et API inchangées.
 
@@ -7058,7 +7060,7 @@ const urlParamsJS = new URLSearchParams(window.location.search);
         // ==========================================
         // GESTION DU STAFF ET CLOUD
         // ==========================================
-        async function syncStaffAccessToCloud(dirList) {
+        async function syncStaffAccessToCloud(dirList, options = {}) {
             try {
                 let staffAccessPayload = dirList
                     .filter(s => /^\d{4,12}$/.test(String(s.pin || '').trim()))
@@ -7145,7 +7147,7 @@ const urlParamsJS = new URLSearchParams(window.location.search);
                 if (!syncCache.activeOrders) syncCache.activeOrders = {};
                 syncCache.activeOrders.STAFF_ACCESS = { data: staffAccessPayload };
                 localStorage.setItem('EMPIRE_GLOBAL_SYNC', JSON.stringify(syncCache));
-                await refreshRhStaffFromServer();
+                if (!options.deferRefresh) await refreshRhStaffFromServer();
                 return true;
             } catch (e) {
                 console.error(
@@ -7639,12 +7641,36 @@ const urlParamsJS = new URLSearchParams(window.location.search);
 
             // STAFF_ACCESS est prioritaire : c'est ce qui rend le PIN utilisable
             // par les portails et la pointeuse.
-            const accessPromise = syncStaffAccessToCloud(dir);
-            const directoryPromise = syncDirectoryMasterToCloud(dir);
-            const [accessOk, directoryOk] = await Promise.all([
-                accessPromise,
-                directoryPromise
-            ]);
+            // V344 : éviter deux écritures concurrentes et la relecture intermédiaire.
+            const snapshot = JSON.parse(JSON.stringify(dir));
+            const accessOk = await syncStaffAccessToCloud(snapshot, {deferRefresh:true});
+            const directoryOk = accessOk && await syncDirectoryMasterToCloud(snapshot);
+            let contactsVerified = false;
+            if (accessOk && directoryOk) {
+                try {
+                    const state = await API.getState();
+                    const a = state?.activeOrders?.STAFF_ACCESS?.data;
+                    const d = state?.activeOrders?.DIRECTORY_MASTER?.data;
+                    const expected = snapshot.filter(row => row.active !== false && normalizeRhEmailV241(row.email));
+                    const matches = (rows, row) => {
+                        if (!Array.isArray(rows) || !String(row.id ?? '').trim()) return false;
+                        const found = rows.filter(x => String(x?.id ?? '').trim() === String(row.id).trim());
+                        return found.length === 1 && found[0].active !== false &&
+                            normalizeRhEmailV241(found[0].email) === normalizeRhEmailV241(row.email);
+                    };
+                    contactsVerified = Array.isArray(a) && Array.isArray(d) &&
+                        expected.every(row => matches(a,row) && matches(d,row));
+                    console.info('[iCHEF RH V344] CONTACTS_VERIFIES', {ok:contactsVerified, expected:expected.length});
+                    if (contactsVerified) syncRhStaffFromState(state, {render:false});
+                } catch (_) {
+                    console.warn('[iCHEF RH V344] RELECTURE_CONTACTS_IMPOSSIBLE');
+                }
+            }
+            if (accessOk && directoryOk && !contactsVerified) {
+                setStaffPinStatusV203('warn','Coordonnées RH non confirmées par le serveur');
+                alert('Les coordonnées Staff ne sont pas confirmées dans les deux registres serveur. Vérifiez la fiche avant de renvoyer une invitation.');
+                return false;
+            }
 
             refreshViews();
             if (directoryOk && accessOk) {
@@ -17658,6 +17684,10 @@ window.__ICHEF_RH_CORE_BUILD__='RH-CORE-V252-13E-ANNUEL-MENSUEL';
   if (document.body) render();
   else document.addEventListener('DOMContentLoaded', render, { once:true });
 })();
+
+
+
+
 
 
 
