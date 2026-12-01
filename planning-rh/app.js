@@ -229,7 +229,7 @@ function mkDevice(){
  return id;
 }
 device=mkDevice();let oldTenant='';try{oldTenant=localStorage.getItem('ichef_tenant_id')||'';}catch{}tenant=(query.get('tenantID')||oldTenant||'').trim().slice(0,80);$('login-tenant').value=tenant;if($('rh-handoff-return'))$('rh-handoff-return').href='/rh.html?tenantID='+encodeURIComponent(tenant);
-function setStatus(text,error=false){$('board-status').textContent=(error?'● ':'● ')+text;$('board-status').style.color=error?'#b64140':'#357b66';}
+function setStatus(text,error=false){$('board-status').textContent=(error?'● ':'● ')+text;$('board-status').style.color=error?'#b64140':(/en cours|enregistrement|accusé serveur requis/i.test(text)?'#a66a1e':'#357b66');}
 function notify(message){$('toast').textContent=message;$('toast').classList.remove('hide');clearTimeout(notify.timer);notify.timer=setTimeout(()=>$('toast').classList.add('hide'),4300);}
 function showAuth(error=''){
  if(query.get('fromRh')==='1'){
@@ -246,7 +246,7 @@ function forget(){try{sessionStorage.removeItem(authKey());}catch{}}
 function authHeaders(){return {'Accept':'application/json','Authorization':`Bearer ${token}`,'X-iCHEF-Tenant':tenant,'X-iCHEF-Device':device};}
 async function jsonFetch(path,opts={}){
  const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),12500);
- try{const response=await fetch(new URL(path,RH_API_BASE),{...opts,credentials:'include',cache:'no-store',signal:ctrl.signal});const data=await response.json().catch(()=>({}));if(!response.ok||data.success===false){const err=new Error(data.error||`Erreur HTTP ${response.status}`);err.status=response.status;err.code=data.code;throw err;}return data;}
+ try{const response=await fetch(new URL(path,RH_API_BASE),{...opts,credentials:'include',cache:'no-store',signal:ctrl.signal});const data=await response.json().catch(()=>({}));if(!response.ok||data.success===false){const err=new Error(data.error||`Erreur HTTP ${response.status}`);err.status=response.status;err.code=data.code;throw err;}if(path==='/api/rh/planning/premium/day'&&(!data.success||!data.versionId||!data.serverTime||data.backupConfirmed!==true||data.backupId!==data.versionId))throw Error('Écriture ou sauvegarde non confirmée (V348A). Actualisez avant de réessayer.');return data;}
  finally{clearTimeout(timer);}
 }
 async function login(ev){ev.preventDefault();const t=$('login-tenant').value.trim();const pin=$('login-pin').value.trim();if(!/^[a-z0-9_-]{2,80}$/i.test(t)||!/^[0-9]{4,12}$/.test(pin))return void ($('login-error').textContent='Identifiant ou code PIN invalide.');const btn=$('login-button');btn.disabled=true;$('login-error').textContent='Vérification sécurisée…';
@@ -907,7 +907,7 @@ if(focusedStaffId&&!staff.some(p=>p.id===focusedStaffId)&&!selected)focusedStaff
 publication=res.publication||null;readOnly=rhSettings.planningStatus==='locked';lastFetch=Date.now();
 $('publication-status').textContent=publication?.status==='published'?'✓ Mois publié':
   publication?.status==='to_review'?'⚠ Modifié après publication · à revalider':'Publication : en attente';
-updateDepartments();render();setStatus(`RH + Planning synchronisés · ${staff.length} collaborateurs actifs · ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}${readOnly?' · planning verrouillé':''}`);
+updateDepartments();render();setStatus(`Planning lu sur le serveur · ${staff.length} collaborateurs actifs · ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}${readOnly?' · planning verrouillé':''}`);
 // V276 : cibler exactement le salarié et la date demandés depuis RH après la réponse serveur autorisée.
 if(pendingRhJump){const jump=pendingRhJump;pendingRhJump=null;
  if(jump.tenant===tenant){const match=staff.find(p=>String(p.id)===String(jump.staffId));
@@ -934,6 +934,10 @@ function closeModal(){selected=null;legalEditRender();$('modal-backdrop').classL
 function updateForm(){const k=$('kind').value;document.querySelectorAll('[data-preset]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.preset===k)));for(const id of ['time1','time2'])$(id).classList.toggle('hide',!['M','S','C'].includes(k));$('split-row').classList.toggle('hide',k!=='C');legalEditRender();}
 function pair(a,b){return /^\d{2}:\d{2}$/.test(a)&&/^\d{2}:\d{2}$/.test(b)&&a!==b;}
 function getDraft(){const k=$('kind').value,original=selected?.base||{},note=$('note').value.trim().slice(0,500);let r={...original,status:'off',s1:'',s2:'',pause:0,obs:packDayTasks(note,splitDayTasks(String(original.obs||'')).tasks)};if(['M','S','C'].includes(k)){if(!pair($('start').value,$('end').value))throw Error('Horaires de service invalides.');r.status=k==='M'?'off_soir':k==='S'?'off_matin':'present';const s=`${$('start').value}-${$('end').value}`;if(k==='S')r.s2=s;else r.s1=s;if(k==='C'){if(!pair($('split-start').value,$('split-end').value))throw Error('Deuxième service invalide.');r.s2=`${$('split-start').value}-${$('split-end').value}`;}}else{r.status=({R:'off',CP:'conge',MAL:'maladie',RECUP:'recup',FERIE:'ferie',FORM:'formation',A:'absence_autorisee',NJS:'absence_injustifiee',ACC:'accident_travail',MAT:'maternite',PAT:'paternite',PAR:'parental',EFM:'enfant_malade',EVF:'evenement_familial',DEC:'deces',SSL:'sans_solde',O:'off'})[k]||'off';}return k==='O'?null:r;}
+function ichefV348Signature(value){
+ const normalize=v=>Array.isArray(v)?v.map(normalize):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,normalize(v[k])])):v;
+ return JSON.stringify(normalize(value??null));
+}
 async function saveMultiple(){
  if(!selected?.bulkCells?.length||busy||readOnly||!token)return;
  const cells=selected.bulkCells.slice().sort((a,b)=>a.date.localeCompare(b.date)||a.person.localeCompare(b.person));
@@ -948,12 +952,17 @@ async function saveMultiple(){
  busy=true;const btn=$('shift-form').querySelector('[type="submit"]');btn.disabled=true;multiUpdateToolbar();
  let done=0,failed=null;const changedMonths=new Set();
  try{
+  const baseSignatures=new Map(cells.map(c=>[multiKey(c.person,c.date),ichefV348Signature(state?.[c.date.slice(0,7)]?.[c.person]?.[String(Number(c.date.slice(8)))]??null)]));
   // Toujours relire les mois officiels avant écriture, afin de préserver
   // les dernières notes, tâches et révisions de chaque case.
   for(const mm of new Set(cells.map(c=>c.date.slice(0,7)))){
    const res=await jsonFetch(`/api/rh/planning/premium/state?tenantID=${encodeURIComponent(tenant)}&month=${mm}`,{headers:authHeaders()});
    if(res.settings?.planningStatus==='locked')throw Error(`Planning verrouillé (${mm}).`);
    state={...state,...(res.timesheets||{})};
+  }
+  for(const cell of cells){
+   const actual=state?.[cell.date.slice(0,7)]?.[cell.person]?.[String(Number(cell.date.slice(8)))]??null;
+   if(ichefV348Signature(actual)!==baseSignatures.get(multiKey(cell.person,cell.date)))throw Error(`Conflit le ${cell.date} : actualisez et vérifiez les horaires avant de réessayer.`);
   }
   for(const cell of cells){
    const p=staff.find(s=>String(s.id)===cell.person);
