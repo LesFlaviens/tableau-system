@@ -2,6 +2,11 @@
 
 
 
+
+
+
+
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -25821,7 +25826,18 @@ function ichefStaffSelectEmailIdentityV343(access,directory,email){
     const dd=directory.filter(row=>emailOf(row)===email);
     const counts={staffEmailMatches:aa.length,rhEmailMatches:dd.length};
     if(!aa.length&&!dd.length)return fail('EMAIL_CANONIQUE_NON_RECONNU',counts);
-    if(aa.length>1||dd.length>1)return fail('EMAIL_DOUBLON_DANS_UN_REGISTRE',counts);
+    if(aa.length>1||dd.length>1){
+        // V345 : diagnostic seulement. Aucun choix automatique de compte.
+        const summarize=rows=>{
+            const technicalIds=rows.map(primary).filter(Boolean);
+            return {rows:rows.length, distinctIds:new Set(technicalIds).size,
+                missingIds:rows.length-technicalIds.length,
+                inactive:rows.filter(row=>row.active===false).length};
+        };
+        return fail('EMAIL_DOUBLON_DANS_UN_REGISTRE',{
+            ...counts,staff:summarize(aa),rh:summarize(dd)
+        });
+    }
     const linked=(member,rh)=>{
         const a=primary(member),d=primary(rh);
         if(a&&d&&a===d)return true;
@@ -25851,7 +25867,7 @@ function ichefStaffSelectEmailIdentityV343(access,directory,email){
     return {ok:true,member,directoryEntry,staffId,linkedDifferentIds:Boolean(primary(directoryEntry)&&primary(directoryEntry)!==staffId)};
 }
 async function ichefStaffResolveEmailCanonicalV342(tenantID,email){
-    const fail=(reason,extra={})=>{console.info('[iCHEF STAFF V344]',JSON.stringify({reason,...extra}));return null;};
+    const fail=(reason,extra={})=>{console.info('[iCHEF STAFF V345]',JSON.stringify({reason,...extra}));return null;};
     const tenant=await Tenant.findOne({tenantID},{tenantID:1,status:1,archivedAt:1,demoExpiration:1,moduleAccess:1}).lean();
     if(!ichefStaffTenantEligibleV326(tenant))return fail('ETABLISSEMENT_NON_ELIGIBLE');
     const state=await AppState.findOne({tenantID},{tenantID:1,'activeOrders.STAFF_ACCESS.data':1,'activeOrders.DIRECTORY_MASTER.data':1}).lean();
@@ -40255,5 +40271,5 @@ console.log('==========================================');
 
 
 
-
+99999999999999999999999999999
 
