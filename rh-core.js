@@ -7722,6 +7722,60 @@ const urlParamsJS = new URLSearchParams(window.location.search);
                 return {status:'NETWORK'};
             }
         }
+        // BEGIN V346 — retrait d'une adresse RH uniquement, sans sauvegarde du PIN.
+        const RH_EMAIL_FIELDS_V346=['email','mail','workEmail','personalEmail','emailPro','contactEmail','emailPersonal','emailPersonnel','emailProfessional','emailProfessionnel'];
+        function rhEmailValuesV346(row){
+            return [...RH_EMAIL_FIELDS_V346.map(key=>row?.[key]),row?.contact?.email,row?.contact?.mail]
+                .map(value=>String(value??'').trim().toLowerCase()).filter(Boolean);
+        }
+        let rhEmailClearBusyV346=false;
+        async function rhClearStaffEmailOnlyV346(staffId,expectedEmail){
+            if(rhEmailClearBusyV346)return false;
+            if(!confirm('Retirer uniquement l’adresse e-mail de ce collaborateur ? Les codes/liens d’accès en attente de cette fiche seront annulés. Le PIN, le mot de passe, les sessions ouvertes et les autres données RH ne seront pas modifiés. Les autres modifications du formulaire ne seront pas enregistrées.'))return false;
+            rhEmailClearBusyV346=true;
+            try{
+                const managerPin=getRhDirectionAuthPin();
+                if(!managerPin){alert('Reconnectez-vous en Direction pour retirer cette adresse.');return false;}
+                const proof=await verifyPinWithServer(managerPin);
+                const token=String(proof?.operationsToken||'');
+                if(!proof?.success||proof?.isMaster!==true||!token){alert('Une session Direction valide est nécessaire.');return false;}
+                const response=await fetch(`${SERVER_URL_JS}/api/rh/staff/contact/clear-email`,{
+                    method:'POST',credentials:'omit',cache:'no-store',
+                    headers:{'Content-Type':'application/json','Accept':'application/json','Authorization':`Bearer ${token}`,
+                        'X-iCHEF-Tenant':tenantID_JS,'X-iCHEF-Device':RH_DEVICE_ID},
+                    body:JSON.stringify({tenantID:tenantID_JS,staffId,expectedEmail})
+                });
+                const data=await response.json().catch(()=>({}));
+                if(!response.ok||data.success!==true||data.persisted!==true){
+                    alert(response.status===404?'Le correctif serveur V346 n’est pas encore disponible. Aucune sauvegarde de remplacement effectuée.':(data.error||'Retrait non confirmé. Actualisez RH avant de réessayer.'));
+                    return false;
+                }
+                const confirmed=state=>['STAFF_ACCESS','DIRECTORY_MASTER'].every(key=>{
+                    const rows=state?.activeOrders?.[key]?.data;
+                    if(!Array.isArray(rows))return false;
+                    const matches=rows.filter(row=>String(row?.id??'').trim()===staffId);
+                    return matches.length===1 && rhEmailValuesV346(matches[0]).length===0;
+                });
+                let state=await API.getState();
+                if(!confirmed(state))state=await API.getState();
+                if(!confirmed(state)){
+                    alert('Le serveur a confirmé le retrait, mais la relecture RH ne le confirme pas encore. Actualisez la page avant toute autre sauvegarde.');
+                    return false;
+                }
+                syncRhStaffFromState(state,{render:false});
+                refreshViews();
+                console.info('[iCHEF RH V346] EMAIL_RETIRE_ET_VERIFIE');
+                showToast('Adresse e-mail retirée des deux registres · PIN conservé');
+                closeModals();
+                return true;
+            }catch(_){
+                alert('Retrait ou actualisation non confirmé. Rechargez la page RH avant de réessayer.');
+                return false;
+            }finally{rhEmailClearBusyV346=false;}
+        }
+        console.info('[iCHEF RH V346] retrait e-mail indépendant du PIN disponible');
+        // END V346 — retrait ciblé.
+
         async function saveStaff() {
             let name = document.getElementById('staff-name').value.trim();
             let title = document.getElementById('staff-title').value.trim();
@@ -7748,6 +7802,18 @@ const urlParamsJS = new URLSearchParams(window.location.search);
                 normalizeRhWhatsappPhoneV241(
                     rawWhatsappV241
                 );
+
+            // V346 : un champ e-mail vidé sur une fiche existante relève d'une
+            // opération ciblée, avant les validations du PIN ou du contrat.
+            if(!rawEmailV241){
+                const clearId=String(document.getElementById('staff-edit-original-id')?.value||'').trim();
+                if(clearId){
+                    const rows=getDir().filter(row=>String(row?.id??'').trim()===clearId);
+                    if(rows.length!==1){alert('Identité RH introuvable ou ambiguë. Actualisez la page.');return false;}
+                    const oldEmail=rhEmailValuesV346(rows[0])[0]||'';
+                    if(oldEmail)return await rhClearStaffEmailOnlyV346(clearId,oldEmail);
+                }
+            }
 
             if (rawEmailV241 && !email) {
                 return alert(
