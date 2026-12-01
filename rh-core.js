@@ -7833,6 +7833,15 @@ const urlParamsJS = new URLSearchParams(window.location.search);
                 return false;
             }
             const existing = identityMatches.length === 1 ? identityMatches[0] : null;
+            // V345 : empêcher une nouvelle attribution d'un e-mail à un autre ID.
+            // Les comptes inactifs restent inclus : aucune réattribution silencieuse.
+            if (email && dir.some(row =>
+                String(row?.id ?? '').trim() !== String(existing?.id ?? '').trim() &&
+                rhContactEmailFromRecordV241(row) === email
+            )) {
+                alert('Cette adresse e-mail est déjà associée à une autre fiche RH. Vérifiez les deux fiches avant de continuer. Aucune modification enregistrée.');
+                return false;
+            }
             // Ne jamais altérer le PIN personnel déjà activé dans Staff.
             if (existing && (existing.staffActivatedAt || existing.pinUpdatedAt) &&
                 pin !== String(existing.pin ?? '')) {
