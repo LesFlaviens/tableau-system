@@ -1,7 +1,3 @@
-
-
-
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -37540,6 +37536,27 @@ function ichefPremiumRhReasonRequiredV301(dateStr, settings = {}, now = new Date
     // Y compris jours passés : tous les jours avant J+14 demandent un motif.
     return diff<14;
 }
+// V348A : journal indépendant du planning actif. Même transaction que la case.
+// Aucun changement d'authentification, de notification ou de règle RH.
+async function ichefPlanningCommitV348(condition, changes, version, actorId) {
+    const session=await mongoose.startSession();
+    try {
+        await session.withTransaction(async()=>{
+            const result=await AppState.updateOne(condition,changes,{session});
+            if(result.matchedCount!==1){
+                const err=new Error('PLANNING_CONFLICT_V348');err.code='PLANNING_CONFLICT_V348';throw err;
+            }
+            await mongoose.connection.collection('ichefplanningbackups').insertOne({
+                _id:version.id, tenantID:version.tenantID, staffId:version.staffId,
+                date:version.date, month:version.month, createdAt:version.createdAt,
+                actorId:String(actorId||''), source:version.source, reason:version.reason,
+                before:version.before, after:version.after,
+                schemaVersion:1
+            },{session});
+        },{readConcern:{level:'snapshot'},writeConcern:{w:'majority'}});
+    } finally { await session.endSession().catch(()=>{}); }
+}
+
 app.post('/api/rh/planning/premium/day', async(req,res)=>{
     res.setHeader('Cache-Control','no-store, private');
     try {
@@ -37605,8 +37622,13 @@ app.post('/api/rh/planning/premium/day', async(req,res)=>{
             changes.$set[`activeOrders.PLANNING_PUBLICATIONS_MASTER.data.${mm}.editedAfterPublicationAt`] = now.toISOString();
         }
         if(ichefPlanningDayHasContent(before||{}))changes.$push['activeOrders.PLANNING_NOTIFICATIONS_MASTER.data']={$each:[notification],$slice:-5000};
-        const result=await AppState.updateOne(condition,changes);
-        if(result.matchedCount!==1)return res.status(409).json({success:false,code:'PLANNING_CONFLICT',error:'La case a changé sur le serveur. Actualisez votre planning.'});
+        try {
+            await ichefPlanningCommitV348(condition,changes,version,auth.claims?.actorId);
+        } catch(error) {
+            if(error?.code==='PLANNING_CONFLICT_V348')return res.status(409).json({success:false,code:'PLANNING_CONFLICT',error:'La case a changé sur le serveur. Actualisez votre planning.'});
+            console.warn('[PLANNING V348A] TRANSACTION_NON_CONFIRMEE',error?.code||error?.name||'ERROR');
+            return res.status(503).json({success:false,code:'PLANNING_BACKUP_NOT_CONFIRMED',error:'Enregistrement et sauvegarde non confirmés. Actualisez pour vérifier avant de réessayer.'});
+        }
         // Même source partagée avec RH/Staff/IA ; les pointages ne sont pas touchés.
         try{if(typeof ichefEmitStaffSyncRequired==='function')ichefEmitStaffSyncRequired(auth.tenantID,{tableId:'TIMESHEETS_MASTER',source:'premium-pwa',timestamp:now.toISOString()});}catch(_){}
         io.to(auth.tenantID).emit('rhPlanningUpdated',{tenantID:auth.tenantID,source:'PLANNING_PREMIUM_PWA',changed:1,timestamp:now.toISOString()});
@@ -37614,7 +37636,7 @@ app.post('/api/rh/planning/premium/day', async(req,res)=>{
         ichefNotifBackgroundV308({tenantID:auth.tenantID,staffIds:[sid],
             eventId:'planning-day-'+id,category:window.urgent===true?'URGENT':'PLANNING',
             title:'Votre planning a changé',body:'Consultez vos horaires dans iCHEF Collaborateur.',actor});
-        return res.json({success:true,changed:1,day:after,staffName:employee.name,versionId:id,serverTime:now.toISOString()});
+        return res.json({success:true,changed:1,day:after,staffName:employee.name,versionId:id,backupId:id,backupConfirmed:true,serverTime:now.toISOString()});
     }catch(e){console.error('[PLANNING PREMIUM DAY]',e);return res.status(500).json({success:false,error:'Impossible d’enregistrer le service.'});}
 });
 // ============================================================================
@@ -40364,12 +40386,4 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
-
-
-
-
-
-
-
-
 
