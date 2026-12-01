@@ -9,13 +9,18 @@
 
 
 
+
+
+
+
+
 <!doctype html>
 <html lang="fr">
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>iCHEF OS · Planning RH Premium</title>
-<meta name="ichef-build" content="PLANNING-RH-V347-MONTH-COMPACT">
+<meta name="ichef-build" content="PLANNING-RH-V348A-BACKUP-COMPACT">
 <script>if(new URLSearchParams(location.search).get("fromRh")==="1")document.documentElement.classList.add("ichef-from-rh");</script>
 <style>
 :root{--ink:#14212a;--muted:#72808c;--line:#e5e9ed;--bg:#f6f8fa;--white:#fff;--nav:#0e1a25;--nav2:#152634;--gold:#c6a56b;--green:#148e72;--red:#d45c59;--blue:#4c87c1;--orange:#d69449;--shadow:0 10px 34px rgba(20,36,48,.055)}
@@ -1007,7 +1012,7 @@ const premiumChannel=typeof BroadcastChannel!=='undefined'?new BroadcastChannel(
 function broadcastPlanningChange(mm){try{premiumChannel?.postMessage({type:'PLANNING_CHANGED',tenant,month:mm,at:Date.now()});}catch(_){}}
 function mkDevice(){const key='ichef_planning_device_v1';let id='';try{id=localStorage.getItem(key)||'';if(!id){id=crypto.randomUUID();localStorage.setItem(key,id);}}catch{ id=(crypto.randomUUID?.()||('pwa_'+Date.now())); }return id;}
 device=mkDevice();let oldTenant='';try{oldTenant=localStorage.getItem('ichef_tenant_id')||'';}catch{}tenant=(query.get('tenantID')||oldTenant||'').trim().slice(0,80);$('login-tenant').value=tenant;if($('rh-handoff-return'))$('rh-handoff-return').href='/rh.html?tenantID='+encodeURIComponent(tenant);
-function setStatus(text,error=false){$('board-status').textContent=(error?'● ':'● ')+text;$('board-status').style.color=error?'#b64140':'#357b66';}
+function setStatus(text,error=false){$('board-status').textContent=(error?'● ':'● ')+text;$('board-status').style.color=error?'#b64140':(/en cours|enregistrement|accusé serveur requis/i.test(text)?'#a66a1e':'#357b66');}
 function notify(message){$('toast').textContent=message;$('toast').classList.remove('hide');clearTimeout(notify.timer);notify.timer=setTimeout(()=>$('toast').classList.add('hide'),4300);}
 function showAuth(error=''){
  if(query.get('fromRh')==='1'){
@@ -1024,7 +1029,7 @@ function forget(){try{sessionStorage.removeItem(authKey());}catch{}}
 function authHeaders(){return {'Accept':'application/json','Authorization':`Bearer ${token}`,'X-iCHEF-Tenant':tenant,'X-iCHEF-Device':device};}
 async function jsonFetch(path,opts={}){
  const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),12500);
- try{const response=await fetch(new URL(path,RH_API_BASE),{...opts,credentials:'include',cache:'no-store',signal:ctrl.signal});const data=await response.json().catch(()=>({}));if(!response.ok||data.success===false){const err=new Error(data.error||`Erreur HTTP ${response.status}`);err.status=response.status;err.code=data.code;throw err;}return data;}
+ try{const response=await fetch(new URL(path,RH_API_BASE),{...opts,credentials:'include',cache:'no-store',signal:ctrl.signal});const data=await response.json().catch(()=>({}));if(!response.ok||data.success===false){const err=new Error(data.error||`Erreur HTTP ${response.status}`);err.status=response.status;err.code=data.code;throw err;}if(path==='/api/rh/planning/premium/day'&&(!data.success||!data.versionId||!data.serverTime||data.backupConfirmed!==true||data.backupId!==data.versionId))throw Error('Écriture ou sauvegarde non confirmée (V348A). Actualisez avant de réessayer.');return data;}
  finally{clearTimeout(timer);}
 }
 async function login(ev){ev.preventDefault();const t=$('login-tenant').value.trim();const pin=$('login-pin').value.trim();if(!/^[a-z0-9_-]{2,80}$/i.test(t)||!/^[0-9]{4,12}$/.test(pin))return void ($('login-error').textContent='Identifiant ou code PIN invalide.');const btn=$('login-button');btn.disabled=true;$('login-error').textContent='Vérification sécurisée…';
@@ -1754,7 +1759,7 @@ if(focusedStaffId&&!staff.some(p=>p.id===focusedStaffId)&&!selected)focusedStaff
 publication=res.publication||null;readOnly=rhSettings.planningStatus==='locked';lastFetch=Date.now();
 $('publication-status').textContent=publication?.status==='published'?'✓ Mois publié':
   publication?.status==='to_review'?'⚠ Modifié après publication · à revalider':'Publication : en attente';
-updateDepartments();render();setStatus(`RH + Planning synchronisés · ${staff.length} collaborateurs actifs · ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}${readOnly?' · planning verrouillé':''}`);
+updateDepartments();render();setStatus(`Planning lu sur le serveur · ${staff.length} collaborateurs actifs · ${new Date().toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'})}${readOnly?' · planning verrouillé':''}`);
 // V276 : cibler exactement le salarié et la date demandés depuis RH après la réponse serveur autorisée.
 if(pendingRhJump){const jump=pendingRhJump;pendingRhJump=null;
  if(jump.tenant===tenant){const match=staff.find(p=>String(p.id)===String(jump.staffId));
@@ -1815,12 +1820,17 @@ async function saveMultiple({quick=false}={}){
  busy=true;const btn=$('shift-form').querySelector('[type="submit"]');btn.disabled=true;multiUpdateToolbar();
  let done=0,failed=null;const changedMonths=new Set(),proofs=[];
  try{
+  const baseSignatures=new Map(cells.map(c=>[multiKey(c.person,c.date),ichefV348Signature(state?.[c.date.slice(0,7)]?.[c.person]?.[String(Number(c.date.slice(8)))]??null)]));
   // Toujours relire les mois officiels avant écriture, afin de préserver
   // les dernières notes, tâches et révisions de chaque case.
   for(const mm of new Set(cells.map(c=>c.date.slice(0,7)))){
    const res=await jsonFetch(`/api/rh/planning/premium/state?tenantID=${encodeURIComponent(tenant)}&month=${mm}`,{headers:authHeaders()});
    if(res.settings?.planningStatus==='locked')throw Error(`Planning verrouillé (${mm}).`);
    state={...state,...(res.timesheets||{})};
+  }
+  for(const cell of cells){
+   const actual=state?.[cell.date.slice(0,7)]?.[cell.person]?.[String(Number(cell.date.slice(8)))]??null;
+   if(ichefV348Signature(actual)!==baseSignatures.get(multiKey(cell.person,cell.date)))throw Error(`Conflit le ${cell.date} : actualisez et vérifiez les horaires avant de réessayer.`);
   }
   for(const cell of cells){
    const p=staff.find(s=>String(s.id)===cell.person);
@@ -2162,13 +2172,21 @@ function ichefV310Template(){
   s2:c.kind==='S'?`${c.start}-${c.end}`:c.kind==='C'?`${c.start2}-${c.end2}`:'',
   pause:['M','S','C'].includes(c.kind)?Number(c.pause||0):0};
 }
+// Comparaison indépendante de l'ordre des propriétés JSON.
+function ichefV348Signature(value){
+ const normalize=v=>Array.isArray(v)?v.map(normalize):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,normalize(v[k])])):v;
+ return JSON.stringify(normalize(value??null));
+}
 function ichefV310PaintCell(person,date){
  if(!token||readOnly||busy||ichefV310Saving||!multiValidDate(date))return false;
  const key=multiKey(person,date),already=ichefV310Drafts.has(key);
  if(!already&&ichefV310Drafts.size>=MULTI_CELL_LIMIT){notify('Maximum 200 changements à la fois. Enregistrez le planning.');return false;}
  try{
   const template=ichefV310Template();
-  ichefV310Drafts.set(key,{person,date,template});
+  const previous=ichefV310Drafts.get(key);
+  const base=state?.[date.slice(0,7)]?.[person]?.[String(Number(date.slice(8)))]??null;
+  const baseSignature=previous?previous.baseSignature:ichefV348Signature(base);
+  ichefV310Drafts.set(key,{person,date,template,baseSignature});
   multiCells.set(key,{person,date});
   return true;
  }catch(e){notify(e.message);return false;}
@@ -2229,6 +2247,11 @@ async function ichefV310SaveDrafts(){
    if(current.tenantID!==tenant)throw Error('Établissement différent : opération refusée.');
    if(current.settings?.planningStatus==='locked')throw Error(`Planning verrouillé (${mm}).`);
    state={...state,...(current.timesheets||{})};
+  }
+  // Contrôle de toutes les cases avant la première écriture. Ne pas adopter silencieusement les révisions d'un autre appareil.
+  for(const draft of rows){
+   const actual=state?.[draft.date.slice(0,7)]?.[draft.person]?.[String(Number(draft.date.slice(8)))]??null;
+   if(ichefV348Signature(actual)!==draft.baseSignature)throw Error(`Conflit le ${draft.date} : une case a changé. Vérifiez le planning officiel avant de refaire cette sélection.`);
   }
   for(const draft of rows){
    const person=staff.find(p=>String(p.id)===draft.person);
@@ -2464,6 +2487,10 @@ void startPlanningV283();
 </style>
 </body>
 </html>
+
+
+
+
 
 
 
