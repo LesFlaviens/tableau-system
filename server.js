@@ -2,11 +2,6 @@
 
 
 
-
-
-
-
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -470,6 +465,7 @@ function ichefSecurityRateLimitForPath(pathname,req){
 
     if(
         p === '/api/staff/activation/admin/email' ||
+        p === '/api/rh/staff/contact/clear-email' || // V346 : suppression ciblée RH, quota existant
         p === '/api/staff/activation/email/request' ||
         p === '/api/staff/activation/auto/manager'
     ){
@@ -24894,6 +24890,110 @@ app.post('/api/staff/activation/manager/invite',async(req,res)=>{
 });
 
 // V216 — appelée après une création RH validée. Session manager obligatoire.
+// BEGIN V346 RH CONTACT EMAIL ONLY — indépendant du PIN et des sauvegardes globales.
+const ICHEF_RH_EMAIL_FIELDS_V346=Object.freeze([
+    'email','mail','workEmail','personalEmail','emailPro','contactEmail',
+    'emailPersonal','emailPersonnel','emailProfessional','emailProfessionnel'
+]);
+function ichefRhEmailValuesV346(row){
+    return [...ICHEF_RH_EMAIL_FIELDS_V346.map(key=>row?.[key]),row?.contact?.email,row?.contact?.mail]
+        .map(value=>String(value??'').trim().toLowerCase()).filter(Boolean);
+}
+function ichefRhPlanClearEmailV346(state,staffId,expectedEmail){
+    const fail=reason=>({ok:false,reason});
+    const selected=[];
+    for(const table of ['STAFF_ACCESS','DIRECTORY_MASTER']){
+        const rows=state?.activeOrders?.[table]?.data;
+        if(!Array.isArray(rows))return fail('REGISTRE_INDISPONIBLE');
+        const hits=rows.map((row,index)=>({row,index})).filter(({row})=>row && String(row.id??'').trim()===staffId);
+        if(hits.length!==1)return fail('ID_ABSENT_OU_AMBIGU');
+        const {row,index}=hits[0];
+        // Ne pas effacer une nouvelle adresse ou une adresse secondaire différente.
+        if(ichefRhEmailValuesV346(row).some(email=>email!==expectedEmail))return fail('EMAIL_MODIFIE_OU_DIVERGENT');
+        selected.push({table,rows,row,index});
+    }
+    const aliases=[...new Set(selected.flatMap(({row})=>ichefStaffActivationAliases(row)))];
+    if(!aliases.includes(staffId))return fail('ID_NON_CANONIQUE');
+    // Les deux lignes peuvent partager leurs alias entre elles, jamais avec un tiers.
+    if(selected.some(({rows,index})=>rows.some((other,i)=>i!==index && other &&
+        ichefStaffActivationAliases(other).some(id=>aliases.includes(id)))))return fail('ALIAS_PARTAGE');
+    const changes={};
+    for(const {table,row,index} of selected){
+        const prefix=`activeOrders.${table}.data.${index}`;
+        changes[`${prefix}.email`]='';
+        for(const field of ICHEF_RH_EMAIL_FIELDS_V346){
+            if(Object.prototype.hasOwnProperty.call(row,field))changes[`${prefix}.${field}`]='';
+        }
+        if(row.contact && typeof row.contact==='object' && !Array.isArray(row.contact)){
+            for(const field of ['email','mail']){
+                if(Object.prototype.hasOwnProperty.call(row.contact,field))changes[`${prefix}.contact.${field}`]='';
+            }
+        }
+    }
+    return {ok:true,changes,aliases};
+}
+app.post('/api/rh/staff/contact/clear-email',async(req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    let session=null;
+    try{
+        const tenantID=cleanString(req.body?.tenantID);
+        const deviceId=String(req.headers?.['x-ichef-device']||'').trim();
+        const claims=tenantID && ichefVerifySignedSession(ichefBearerToken(req),{tenantID,scope:'OPS_MASTER'});
+        // Session MASTER signée existante, liée à l'établissement ET à l'appareil.
+        if(!claims || claims.role!=='MASTER' || !deviceId || String(claims.deviceId||'')!==deviceId){
+            return res.status(403).json({success:false,code:'RH_DIRECTION_REQUIRED',error:'Session Direction valide requise.'});
+        }
+        const auth=await ichefLoadStaffActivationManagerSession(req);
+        if(!auth.ok || auth.source!=='OPS_MASTER' || auth.tenantID!==tenantID){
+            return res.status(403).json({success:false,code:'RH_DIRECTION_REQUIRED',error:'Droits Direction requis pour retirer une adresse.'});
+        }
+        const staffId=typeof req.body?.staffId==='string'?req.body.staffId.trim():'';
+        const expectedEmail=typeof req.body?.expectedEmail==='string'?req.body.expectedEmail.trim().toLowerCase():'';
+        if(!staffId || staffId.length>160 || expectedEmail.length>120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(expectedEmail)){
+            return res.status(400).json({success:false,code:'RH_CONTACT_INVALID',error:'Identifiant ou ancienne adresse non valide.'});
+        }
+        // Une seule transaction : les deux registres et les demandes d'accès en attente.
+        // Aucune écriture des PIN, mots de passe, sessions, appareils ou autres dossiers.
+        session=await mongoose.startSession();
+        let outcome=null;
+        await session.withTransaction(async()=>{
+            outcome=null;
+            const state=await AppState.collection.findOne({tenantID},{
+                projection:{tenantID:1,'activeOrders.STAFF_ACCESS.data':1,'activeOrders.DIRECTORY_MASTER.data':1},session
+            });
+            const plan=ichefRhPlanClearEmailV346(state,staffId,expectedEmail);
+            if(!plan.ok){outcome=plan;return;}
+            const now=new Date();
+            const changes={...plan.changes,
+                'activeOrders.STAFF_ACCESS.updatedAt':now.toISOString(),
+                'activeOrders.DIRECTORY_MASTER.updatedAt':now.toISOString()};
+            const write=await AppState.collection.updateOne({_id:state._id,tenantID},{$set:changes},{session});
+            if(write.matchedCount!==1)throw new Error('RH_CONTACT_STATE_CHANGED');
+            const reset=await IchefStaffPinReset.updateMany({tenantID,staffId:{$in:plan.aliases},usedAt:null},{$set:{usedAt:now}},{session});
+            const invites=await IchefStaffActivation.updateMany({tenantID,staffId:{$in:plan.aliases},usedAt:null,revokedAt:null},{$set:{revokedAt:now}},{session});
+            outcome={ok:true,resetCount:Number(reset.modifiedCount||0),inviteCount:Number(invites.modifiedCount||0)};
+        },{readConcern:{level:'snapshot'},writeConcern:{w:'majority'}});
+        if(!outcome?.ok){
+            console.info('[iCHEF RH V346] EMAIL_NON_RETIRE',outcome?.reason||'TRANSACTION_NON_CONFIRMEE');
+            return res.status(409).json({success:false,code:outcome?.reason||'RH_CONTACT_NOT_CONFIRMED',error:'Coordonnées ou identité modifiées/ambiguës. Actualisez RH avant de réessayer.'});
+        }
+        console.info('[iCHEF RH V346] EMAIL_RETIRE',{resetCount:outcome.resetCount,inviteCount:outcome.inviteCount});
+        void ichefWriteSecurityEvent({req,tenantID,type:'RH_STAFF_EMAIL_REMOVED',severity:'INFO',detail:'Retrait de l’adresse RH par Direction; demandes d’accès en attente révoquées.',blocked:false});
+        try{
+            const timestamp=new Date().toISOString();
+            io.to(tenantID).emit('server-state-changed',{tenantID,tableId:'STAFF_ACCESS',source:'rh-contact-email-clear-v346',timestamp});
+            ichefEmitStaffSyncRequired(tenantID,{tableId:'STAFF_ACCESS',source:'rh-contact-email-clear-v346',staffId,timestamp});
+        }catch(_){}
+        return res.json({success:true,persisted:true,code:'RH_EMAIL_REMOVED_V346'});
+    }catch(error){
+        console.warn('[iCHEF RH V346] EMAIL_CLEAR_TRANSACTION_FAILED',error?.code||error?.name||'ERROR');
+        return res.status(503).json({success:false,code:'RH_EMAIL_CLEAR_NOT_CONFIRMED',error:'Retrait non confirmé. Actualisez RH avant de réessayer.'});
+    }finally{
+        if(session)await session.endSession().catch(()=>{});
+    }
+});
+// END V346 RH CONTACT EMAIL ONLY
+
 app.post('/api/staff/activation/auto/manager',async(req,res)=>{
     res.setHeader('Cache-Control','no-store');
     try{
@@ -40264,6 +40364,12 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
+
+
+
+
+
+
 
 
 
