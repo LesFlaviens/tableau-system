@@ -1,3 +1,18 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -427,6 +442,7 @@ function ichefSecurityRateLimitForPath(pathname,req){
     if(p === '/api/ichef/control/v320/events'){
         return {limit:120,windowMs:60_000,blockMs:5*60_000};
     }
+    if(p.startsWith('/api/staff/punch-requests/v350')||p.startsWith('/api/rh/punch-requests/v350')) return {limit:60,windowMs:60_000,blockMs:60_000};
     if(p === '/api/rh/time-control/v329') return {limit:30,windowMs:60_000,blockMs:5*60_000};
     if(p === '/api/rh/planning/session'){
         return {limit:12,windowMs:60_000,blockMs:5*60_000};
@@ -37501,6 +37517,89 @@ app.get('/api/rh/time-control/v329', async (req,res)=>{
  }catch(e){console.error('[TIME CONTROL V329]',e);return res.status(500).json({success:false,error:'Analyse RH indisponible.'});}
 });
 
+
+// V350A — demandes d'oubli de pointage : registre indépendant, quota atomique.
+// Aucune modification du pointage brut ni des feuilles RH ; décision humaine.
+const ICHEF_FORGOT_LIMIT_V350=4;
+const ichefForgotCollectionV350=()=>mongoose.connection.collection('ichefstaffpunchrequests');
+function ichefForgotCalendarV350(now=new Date()){
+    const parts=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Paris',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now).filter(x=>x.type!=='literal').map(x=>[x.type,x.value]));
+    const today=`${parts.year}-${parts.month}-${parts.day}`;
+    return {today,month:today.slice(0,7)};
+}
+function ichefForgotKeyV350(tenant,staff,month){return nodeCrypto.createHash('sha256').update(JSON.stringify([tenant,staff,month])).digest('hex');}
+function ichefForgotValidDateV350(d){if(!/^\d{4}-\d{2}-\d{2}$/.test(d))return false;const dt=new Date(d+'T12:00:00Z');return Number.isFinite(+dt)&&dt.toISOString().slice(0,10)===d;}
+function ichefForgotCandidatesV350(auth,today){
+    const o=auth.state?.activeOrders||{},id=String(auth.staff.id),
+      // Exact technical IDs only; do not identify someone by PIN or name.
+      real=o.RH_TIMESHEET_REAL?.data?.months||{},plan=o.TIMESHEETS_MASTER?.data||{},pub=o.PLANNING_PUBLICATIONS_MASTER?.data||{};
+    const result=[];
+    for(let i=2;i<=30;i++){
+        const d=new Date(today+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-i);
+        const date=d.toISOString().slice(0,10),mm=date.slice(0,7),dy=String(Number(date.slice(8)));
+        const a=real[mm]?.staff?.[id]?.days?.[dy];
+        if(a?.correction)continue;
+        const codes=Array.isArray(a?.anomalies)?a.anomalies.map(x=>String(x?.code||'')):[];
+        if(codes.includes('MISSING_ENTRY'))result.push({date,kind:'ENTREE',label:'Sortie sans entrée — à vérifier'});
+        if(codes.includes('MISSING_EXIT'))result.push({date,kind:'SORTIE',label:'Entrée sans sortie — à vérifier'});
+        if(!a&&pub[mm]?.status==='published'&&ichefStaffRhPlanningHours(plan[mm]?.[id]?.[dy]||{})>0)result.push({date,kind:'',label:'Journée planifiée sans feuille réelle — à vérifier (absence possible)'});
+    }
+    return result;
+}
+app.get('/api/staff/punch-requests/v350',async(req,res)=>{
+    res.setHeader('Cache-Control','no-store, private');
+    try{
+        const a=await ichefLoadActiveStaffSession(req);if(!a.ok)return res.status(401).json({success:false,error:a.error});
+        const c=ichefForgotCalendarV350(),sid=String(a.staff.id),col=ichefForgotCollectionV350();
+        const row=await col.findOne({_id:ichefForgotKeyV350(a.tenantID,sid,c.month),tenantID:a.tenantID,staffId:sid});
+        const recent=await col.find({tenantID:a.tenantID,staffId:sid}).sort({month:-1}).limit(2).toArray();
+        const requests=recent.flatMap(x=>x.requests||[]).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
+        const candidates=ichefForgotCandidatesV350(a,c.today).filter(x=>!requests.some(r=>r.date===x.date&&(x.kind===''||r.kind===x.kind)&&r.status!=='refused'));
+        if(candidates.length){
+            // Réutiliser la cloche/push existante, événement dédupliqué côté serveur.
+            const signature=nodeCrypto.createHash('sha256').update(JSON.stringify(candidates.map(x=>[x.date,x.kind]))).digest('hex').slice(0,32);
+            ichefNotifBackgroundV308({tenantID:a.tenantID,staffIds:[sid],eventId:'punch-check-v350-'+signature,category:'POINTAGE',title:'Pointages à vérifier',body:'Consultez Mes heures pour vérifier les éventuels oublis. Si votre quota est atteint, contactez RH.'});
+        }
+        return res.json({success:true,month:c.month,today:c.today,limit:ICHEF_FORGOT_LIMIT_V350,used:(row?.requests||[]).length,requests,candidates});
+    }catch(e){console.error('[STAFF PUNCH REQUEST V350 READ]',e.name);return res.status(500).json({success:false,error:'Demandes de pointage indisponibles.'});}
+});
+app.post('/api/staff/punch-requests/v350',async(req,res)=>{
+    res.setHeader('Cache-Control','no-store, private');
+    try{
+        const a=await ichefLoadActiveStaffSession(req);if(!a.ok)return res.status(401).json({success:false,error:a.error});
+        const c=ichefForgotCalendarV350(),sid=String(a.staff.id),b=req.body||{},date=String(b.date||''),kind=String(b.kind||''),time=String(b.time||''),reason=String(b.reason||'').trim(),id=String(b.requestId||'');
+        if(!ichefForgotValidDateV350(date)||date>c.today||Date.parse(c.today+'T12:00:00Z')-Date.parse(date+'T12:00:00Z')>60*86400000||!['ENTREE','SORTIE','DEBUT_PAUSE','FIN_PAUSE'].includes(kind)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)||reason.length<3||reason.length>500||!/^[a-f0-9-]{36}$/i.test(id))return res.status(400).json({success:false,error:'Date, type, heure ou motif incorrect. Pour les dates anciennes, contactez RH.'});
+        const col=ichefForgotCollectionV350(),key=ichefForgotKeyV350(a.tenantID,sid,c.month),scope={_id:key,tenantID:a.tenantID,staffId:sid};
+        // Retry idempotent, y compris si la réponse précédente a été perdue.
+        const prior=await col.findOne({tenantID:a.tenantID,staffId:sid,'requests.id':id});
+        if(prior){const r=prior.requests.find(x=>x.id===id);if(r.date!==date||r.kind!==kind||r.time!==time||r.reason!==reason)return res.status(409).json({success:false,error:'Identifiant de demande déjà utilisé.'});return res.json({success:true,request:r,duplicate:true});}
+        try{await col.updateOne(scope,{$setOnInsert:{month:c.month,requests:[],createdAt:new Date()}},{upsert:true});}catch(e){if(e.code!==11000)throw e;}
+        const request={id,date,kind,time,reason,status:'pending',createdAt:new Date().toISOString(),staffName:String(a.staff.name||'Collaborateur').slice(0,140)};
+        const result=await col.updateOne({...scope,'requests.id':{$ne:id},[`requests.${ICHEF_FORGOT_LIMIT_V350-1}`]:{$exists:false}},{$push:{requests:request}});
+        if(result.modifiedCount!==1){const row=await col.findOne(scope),existing=row?.requests?.find(x=>x.id===id);if(existing){if(existing.date!==date||existing.kind!==kind||existing.time!==time||existing.reason!==reason)return res.status(409).json({success:false,error:'Identifiant déjà utilisé.'});return res.json({success:true,request:existing,duplicate:true});}return res.status(409).json({success:false,code:'PUNCH_REQUEST_MONTHLY_LIMIT',error:'4 demandes déjà envoyées ce mois. Contactez votre responsable RH pour régulariser votre pointage.'});}
+        return res.status(201).json({success:true,request});
+    }catch(e){console.error('[STAFF PUNCH REQUEST V350 WRITE]',e.name);return res.status(500).json({success:false,error:'Enregistrement non confirmé. Réessayez sans changer la demande.'});}
+});
+app.get('/api/rh/punch-requests/v350',async(req,res)=>{
+    res.setHeader('Cache-Control','no-store, private');
+    try{const a=await ichefLoadRhPlanningManagerSession(req);if(!a.ok)return res.status(401).json({success:false,error:a.error});
+        const month=String(req.query.month||ichefForgotCalendarV350().month);if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))return res.status(400).json({success:false,error:'Mois invalide.'});
+        const rows=await ichefForgotCollectionV350().find({tenantID:a.tenantID,month}).sort({_id:1}).limit(1000).toArray();
+        return res.json({success:true,month,truncated:rows.length===1000,requests:rows.flatMap(x=>(x.requests||[]).map(r=>({...r,staffId:x.staffId,month:x.month}))).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)))});
+    }catch(e){console.error('[RH PUNCH REQUEST V350 READ]',e.name);return res.status(500).json({success:false,error:'Lecture RH indisponible.'});}
+});
+app.post('/api/rh/punch-requests/v350/decision',async(req,res)=>{
+    res.setHeader('Cache-Control','no-store, private');
+    try{const a=await ichefLoadRhPlanningManagerSession(req);if(!a.ok)return res.status(401).json({success:false,error:a.error});
+        const b=req.body||{},sid=String(b.staffId||''),month=String(b.month||''),id=String(b.id||''),decision=String(b.decision||''),reason=String(b.reason||'').trim();
+        if(!sid||sid.length>160||!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)||!/^[a-f0-9-]{36}$/i.test(id)||!['accepted','refused'].includes(decision)||reason.length<3||reason.length>500)return res.status(400).json({success:false,error:'Décision ou motif incorrect.'});
+        const result=await ichefForgotCollectionV350().updateOne({_id:ichefForgotKeyV350(a.tenantID,sid,month),tenantID:a.tenantID,staffId:sid,requests:{$elemMatch:{id,status:'pending'}}},{$set:{'requests.$.status':decision,'requests.$.decisionReason':reason,'requests.$.decidedAt':new Date().toISOString(),'requests.$.decidedBy':String(a.claims.actorId||'MASTER')}});
+        if(result.modifiedCount!==1)return res.status(409).json({success:false,error:'Demande déjà traitée ou introuvable.'});
+        ichefNotifBackgroundV308({tenantID:a.tenantID,staffIds:[sid],eventId:'punch-decision-v350-'+id,category:'POINTAGE',title:'Réponse RH à votre demande',body:'Consultez Mes heures pour connaître la décision concernant votre demande de pointage.'});
+        return res.json({success:true});
+    }catch(e){console.error('[RH PUNCH REQUEST V350 DECISION]',e.name);return res.status(500).json({success:false,error:'Décision non confirmée.'});}
+});
+
 app.get('/api/rh/planning/premium/state', async(req,res)=>{
     res.setHeader('Cache-Control','no-store, private');
     try {
@@ -40386,4 +40485,16 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
+
+
+
+
+
+
+
+
+
+
+
+
 
