@@ -11,6 +11,7 @@
 
 
 
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -59,7 +60,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <title>iCHEF RH · Legal Command Center · France / Suisse</title>
-<meta name="ichef-build" content="RH-V349-AI-PREMIUM-BRIDGE">
+<meta name="ichef-build" content="RH-V350A-PUNCH-REQUESTS">
 <script>
 ;
 /* RH V264 - preserved script #1 */
@@ -450,6 +451,7 @@ html{background:#080a0d}body{margin:0;background:#080a0d;color:#f2f3f4;font:500 
 <button id="rh-cockpit-horizon-btn" type="button" onclick="rhCockpitGoToHorizon()" title="Aller à la dernière semaine planifiable">+6 MOIS</button>
 </div>
 </section>
+<button type="button" id="rh-pr350-open" class="btn-outline" style="margin:8px 0">Oublis de pointage · demandes Staff</button>
 <section class="rh-cockpit-kpis" aria-label="Indicateurs RH">
 <article class="rh-kpi-card blue">
 <div class="rh-kpi-icon">◎</div>
@@ -5145,8 +5147,26 @@ body.rh-v313-section-open > .full-interface:not(#director-hub) {
  const timer=setInterval(install,500);setTimeout(()=>clearInterval(timer),900000);install();
 })();
 </script>
+
+<dialog id="rh-pr350-dialog" style="width:min(850px,95vw);max-height:85vh;overflow:auto;background:#fff;color:#15202a;border:1px solid #b7c5ce;border-radius:14px;padding:20px;z-index:2147483640">
+ <button type="button" id="rh-pr350-close" style="float:right">Fermer ×</button><h2>Oublis de pointage · Staff</h2><p>Une acceptation ne modifie pas les heures. Régularisez ensuite le pointage réel dans Heures & pointages, avec le motif habituel.</p><label>Mois de dépôt <input id="rh-pr350-month" type="month"></label> <button type="button" id="rh-pr350-refresh">Actualiser</button><p role="status" id="rh-pr350-status"></p><div id="rh-pr350-list"></div></dialog>
+<script id="ichef-rh-punch-requests-v350">
+(()=>{'use strict';const $=id=>document.getElementById(id),dlg=$('rh-pr350-dialog');let session=null,seq=0,busy=false,sessionPin='';
+ const authorized=()=>typeof getRhDirectionAuthPin==='function'&&/^\d{4,12}$/.test(getRhDirectionAuthPin());
+ async function getSession(){if(!authorized())throw Error('Connexion Direction requise.');const tenant=String(tenantID_JS),device=String(RH_DEVICE_ID);const pin=getRhDirectionAuthPin();if(session&&session.tenant===tenant&&sessionPin===pin&&session.exp>Date.now()+30000)return session;const r=await fetch(SERVER_URL_JS+'/api/rh/planning/session',{method:'POST',credentials:'include',cache:'no-store',headers:{'Content-Type':'application/json','Accept':'application/json','X-iCHEF-Tenant':tenant,'X-iCHEF-Device':device},body:JSON.stringify({tenantID:tenant,pin,deviceId:device})});const d=await r.json();if(!r.ok||d.success!==true||!d.accessToken)throw Error(d.error||'Connexion refusée.');if(!authorized()||getRhDirectionAuthPin()!==pin)throw Error('Session fermée.');sessionPin=pin;return session={tenant,device,token:d.accessToken,exp:Date.now()+Math.min(7200,Number(d.expiresInSeconds)||7200)*1000};}
+ async function api(path,body){const a=await getSession();const r=await fetch(SERVER_URL_JS+'/api/rh/punch-requests/v350'+path,{method:body?'POST':'GET',cache:'no-store',headers:{'Accept':'application/json','Content-Type':'application/json','X-iCHEF-Tenant':a.tenant,'X-iCHEF-Device':a.device,Authorization:'Bearer '+a.token},...(body?{body:JSON.stringify({...body,tenantID:a.tenant})}:{})});const d=await r.json().catch(()=>({}));if(!r.ok||d.success!==true){if(r.status===401)session=null;throw Error(d.error||'Serveur indisponible.');}return d;}
+ function status(x){$('rh-pr350-status').textContent=x;}
+ function line(p,s){const x=document.createElement('p');x.textContent=s;p.append(x);}
+ async function load(){if(!dlg.open||busy)return;const n=++seq;status('Lecture serveur…');$('rh-pr350-list').replaceChildren();try{const d=await api('?month='+encodeURIComponent($('rh-pr350-month').value));if(n!==seq||!dlg.open||!authorized())return;status(d.requests.length+' demande(s)'+(d.truncated?' · liste limitée':' '));for(const r of d.requests){const box=document.createElement('section');box.style.cssText='padding:12px;margin:10px 0;border:1px solid #d5dfe5;border-radius:9px';line(box,`${r.staffName} · ${r.date} · ${r.kind.replaceAll('_',' ')} ${r.time}`);line(box,`Motif : ${r.reason}`);line(box,r.status==='pending'?'En attente':r.status==='accepted'?'Acceptée pour régularisation':'Refusée');if(r.decisionReason)line(box,r.decisionReason);if(r.status==='pending')for(const [v,label] of [['accepted','Accepter pour régularisation'],['refused','Refuser']]){const b=document.createElement('button');b.type='button';b.textContent=label;b.style.marginRight='8px';b.onclick=async()=>{if(busy||!authorized())return;const reason=prompt('Motif de la décision (obligatoire) :');if(!reason||reason.trim().length<3)return;busy=true;try{await api('/decision',{staffId:r.staffId,month:r.month,id:r.id,decision:v,reason:reason.trim()});}catch(e){alert(e.message);}finally{busy=false;void load();}};box.append(b);}$('rh-pr350-list').append(box);}}catch(e){if(n===seq&&dlg.open)status(e.message);}}
+ $('rh-pr350-open').onclick=()=>{if(!authorized())return alert('Connexion Direction requise.');const dt=new Intl.DateTimeFormat('fr-CA',{timeZone:'Europe/Paris',year:'numeric',month:'2-digit'}).formatToParts(new Date());const parts=Object.fromEntries(dt.map(x=>[x.type,x.value]));$('rh-pr350-month').value=parts.year+'-'+parts.month;dlg.showModal();void load();};$('rh-pr350-close').onclick=()=>dlg.close();$('rh-pr350-refresh').onclick=load;$('rh-pr350-month').onchange=load;dlg.addEventListener('close',()=>{seq++;session=null;sessionPin='';$('rh-pr350-list').replaceChildren();});setInterval(()=>{if(dlg.open&&!authorized())dlg.close();},500);
+})();
+</script>
 </body>
 </html>
+
+
+
+
 
 
 
