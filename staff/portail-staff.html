@@ -11,7 +11,7 @@
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
 <title>iCHEF OS — Mon espace collaborateur</title>
-<meta name="ichef-build" content="V351-STAFF-SMART-LOGIN">
+<meta name="ichef-build" content="V352-STAFF-RECOVERY">
 <meta name="ichef-staff-correctif" content="V302-SINGLE-DOCUMENT-TESTENFC">
 
 <script id="ichef-staff-v230-low-power-hint">
@@ -5061,7 +5061,7 @@ html body #staffForgotCodePanel small,html body .staff-activation-shell small,ht
     <div id="staffForgotRequestPanel">
       <div class="staff-identity-lock">iCHEF SECURITY</div>
 
-      <h2>Mot de passe oublié</h2>
+      <h2>PIN ou mot de passe oublié</h2>
 
       <p>
         Indiquez uniquement votre adresse e-mail enregistrée dans RH. Si votre compte est actif et reconnu, vous recevrez un code à 6 chiffres.
@@ -5617,7 +5617,7 @@ html body #staffForgotCodePanel small,html body .staff-activation-shell small,ht
         <div class="card-header">
           <div>
             <h3>Sécurité de mon compte</h3>
-            <small>WhatsApp · appareil de confiance · app iCHEF</small>
+            <small>Vérification d’identité · appareil de confiance · app iCHEF</small>
           </div>
           <span class="spacer"></span>
           <span class="staff-security-status" id="staff-security-status">SÉCURISÉ</span>
@@ -7282,7 +7282,7 @@ function openStaffForgotPinGate(event){
   if(successPanel) successPanel.hidden=true;
 
   if(tenantField) tenantField.value=tenant;
-  if(staffField) staffField.value=/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(staffId)?staffId:'';
+  if(staffField) staffField.value=/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(staffId)?staffId:String(localStorage.getItem('ichef_staff_last_login_email_'+tenant)||'');
   if(message){
     message.textContent='';
     message.classList.remove('success');
@@ -7371,15 +7371,16 @@ async function requestStaffForgotPin(event){
   if(feedback)feedback.textContent='Demande de code en cours…';
   ichefForgotResetMsg('');
   const controller=new AbortController();
-  const timeout=setTimeout(()=>controller.abort(),30000);
+  const timeout=setTimeout(()=>controller.abort(),65000);
   try{
+    const key=await staffDeviceKeyRecord();
     const response=await fetch(`${SERVER_URL}/api/staff/pin-reset/code/request`,{
       method:'POST', cache:'no-store', credentials:'omit',
       headers:ichefPwaHeaders({
         'Content-Type':'application/json','Accept':'application/json',
         'X-iCHEF-Device':staffDeviceId()
       }),
-      body:JSON.stringify({email:staffId,deviceId:staffDeviceId(),previousChallengeId:STAFF_FORGOT_CHALLENGE_ID}),
+      body:JSON.stringify({email:staffId,deviceId:staffDeviceId(),publicKeyJwk:key.publicKeyJwk,recoveryV352:true,previousChallengeId:STAFF_FORGOT_CHALLENGE_ID}),
       signal:controller.signal
     });
     const data=await response.json().catch(()=>({}));
@@ -7394,6 +7395,9 @@ async function requestStaffForgotPin(event){
     if(!/^[A-Za-z0-9_-]{16,80}$/.test(String(data.challengeId||''))){
       throw new Error('La réponse du serveur est incomplète. Vérifiez la version du serveur.');
     }
+    if(STAFF_FORGOT_CHALLENGE_ID!==String(data.challengeId)){
+      const otp=document.getElementById('staffForgotEmailCode');if(otp)otp.value='';
+    }
     STAFF_FORGOT_CHALLENGE_ID=String(data.challengeId);
     STAFF_FORGOT_RESEND_AFTER=Date.now()+60000;
     const reqPanel=document.getElementById('staffForgotRequestPanel');
@@ -7403,10 +7407,7 @@ async function requestStaffForgotPin(event){
     const hint=document.getElementById('staffForgotCodeHelp');
     if(hint){
       hint.textContent=
-        'Demande enregistrée — ENVOI NON CONFIRMÉ. '+
-        'Si votre e-mail RH est incorrect ou associé à plusieurs comptes, aucun code ne sera envoyé. '+
-        'Vérifiez votre boîte de réception et les indésirables. Sans code après quelques minutes, corrigez vos informations ci-dessous ou contactez votre responsable. '+
-        'Le code est valable 10 minutes après son émission.'+
+        'Saisissez le dernier code reçu par e-mail (valable 10 minutes), puis choisissez votre nouveau PIN. Vérifiez aussi les indésirables. Si aucun code ne vous parvient, contactez RH.'+
         (requestReference ? ' Référence pour la Direction : '+requestReference+'.' : '');
     }
     document.getElementById('staffForgotEmailCode')?.focus();
@@ -7432,6 +7433,7 @@ async function confirmStaffForgotPin(event){
   const pin=String(document.getElementById('staffForgotNewPin')?.value||'');
   const pin2=String(document.getElementById('staffForgotConfirmPin')?.value||'');
   const button=document.getElementById('staffForgotConfirm');
+  if(STAFF_FORGOT_REQUEST_BUSY||button?.disabled)return false;
   if(!/^[A-Za-z0-9_-]{16,80}$/.test(STAFF_FORGOT_CHALLENGE_ID)){
     ichefForgotResetMsg('Demandez un nouveau code de vérification.');return false;
   }
@@ -7446,12 +7448,15 @@ async function confirmStaffForgotPin(event){
   }
   if(button){button.disabled=true;button.textContent='VÉRIFICATION…';}
   ichefForgotResetMsg('Vérification de votre code et enregistrement du PIN…');
+  const resend=document.getElementById('staffForgotResend'),edit=document.getElementById('staffForgotEdit');
+  if(resend)resend.disabled=true;if(edit)edit.disabled=true;
   try{
+    const key=await staffDeviceKeyRecord();
     const response=await fetch(`${SERVER_URL}/api/staff/pin-reset/confirm`,{
       method:'POST',cache:'no-store',credentials:'omit',
       headers:ichefPwaHeaders({'Content-Type':'application/json','Accept':'application/json',
         'X-iCHEF-Device':staffDeviceId()}),
-      body:JSON.stringify({challengeId:STAFF_FORGOT_CHALLENGE_ID,code,newPassword:pin})
+      body:JSON.stringify({challengeId:STAFF_FORGOT_CHALLENGE_ID,code,newPassword:pin,deviceId:staffDeviceId(),publicKeyJwk:key.publicKeyJwk,recoveryV352:true})
     });
     const data=await response.json().catch(()=>({}));
     if(!response.ok || data.success!==true){
@@ -7466,6 +7471,15 @@ async function confirmStaffForgotPin(event){
     }
     if(data.safeTenantID)localStorage.setItem('ichef_tenant_id',String(data.safeTenantID));
     if(data.staffId)localStorage.setItem('ichef_staff_last_login_id',String(data.staffId));
+    const email=String(document.getElementById('staffForgotId')?.value||'').trim();
+    if(data.safeTenantID&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))localStorage.setItem('ichef_staff_last_login_email_'+String(data.safeTenantID).toUpperCase(),email.toLowerCase());
+    if(data.recoveryCompleted===true&&data.deviceTrusted===true&&data.accessToken){
+      try{await finishStaffLogin(data,email);return false;}
+      catch(_){clearStaffAuth();staffEntryShowV171('staffForgotPinGate');}
+    }
+    const loginId=document.getElementById('staffLoginId'),loginTenant=document.getElementById('staffLoginTenant');
+    if(loginId)loginId.value=email||String(data.staffId||'');
+    if(loginTenant&&data.safeTenantID)loginTenant.value=String(data.safeTenantID);
     const codePanel=document.getElementById('staffForgotCodePanel');
     const successPanel=document.getElementById('staffForgotSuccessPanel');
     if(codePanel)codePanel.hidden=true;
@@ -7474,6 +7488,7 @@ async function confirmStaffForgotPin(event){
     ichefForgotResetMsg(String(error?.message||'Réinitialisation impossible.'));
   }finally{
     if(button){button.disabled=false;button.textContent='VALIDER LE CODE ET MON ACCÈS';}
+    if(resend)resend.disabled=false;if(edit)edit.disabled=false;
   }
   return false;
 }
