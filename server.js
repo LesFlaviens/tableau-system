@@ -3,9 +3,6 @@
 
 
 
-
-
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -1602,6 +1599,7 @@ const ichefStaffPinResetSchema = new mongoose.Schema({
     tokenHash:{type:String,default:''},
     codeHash:{type:String,default:''},
     emailHash:{type:String,default:''},
+    recoveryBindingV352:{type:String,default:''},
     mode:{type:String,default:'LINK',index:true},
     attempts:{type:Number,default:0},
     emailMasked:{type:String,default:''},
@@ -26089,10 +26087,23 @@ function ichefStaffResetMailer(){
     return {user,transporter:nodemailer.createTransport({host,port,secure,auth:{user,pass},connectionTimeout:15000,greetingTimeout:15000,socketTimeout:20000})};
 }
 
+// V352: le code de récupération est lié à l'appareil et à sa clé publique.
+// Aucun appareil explicitement révoqué n'est réautorisé par cette route.
+function ichefStaffRecoveryDeviceV352(req){
+    const deviceId=String(req.body?.deviceId||'').trim();
+    if(!deviceId||deviceId.length>180||deviceId!==String(req.headers?.['x-ichef-device']||'').trim())return null;
+    if(!ichefStaffRequestIsPwa(req))return null;
+    const publicKeyJwk=ichefStaffPublicJwkSafe(req.body?.publicKeyJwk);
+    if(!publicKeyJwk)return null;
+    try{nodeCrypto.createPublicKey({key:publicKeyJwk,format:'jwk'});}catch(_){return null;}
+    const binding=ichefStaffPinResetHmac(JSON.stringify(['RECOVERY_V352',deviceId,publicKeyJwk.kty,publicKeyJwk.crv,publicKeyJwk.x,publicKeyJwk.y]));
+    return {deviceId,publicKeyJwk,binding,deviceHash:ichefStaffDeviceHash(deviceId)};
+}
 async function ichefStaffCreatePinResetCode({
     req,
     profile,
-    requestedFrom='SELF_CODE'
+    requestedFrom='SELF_CODE',
+    recoveryBindingV352=''
 }){
     const tenantID=
         cleanString(
@@ -26187,6 +26198,7 @@ async function ichefStaffCreatePinResetCode({
             ),
         emailHash:ichefStaffPinResetHmac(`RECIPIENT|${email.toLowerCase()}`),
         mode:'EMAIL_CODE',
+        recoveryBindingV352,
         attempts:0,
         emailMasked:
             ichefStaffMaskEmail(email),
@@ -26489,6 +26501,8 @@ app.post('/api/staff/pin-reset/code/request',async(req,res)=>{
     });
     try{
         let tenantID='';
+        const recovery=req.body?.recoveryV352===true?ichefStaffRecoveryDeviceV352(req):null;
+        if(req.body?.recoveryV352===true&&!recovery)return res.status(400).json({success:false,error:'Ouvrez iCHEF Staff installé sur cet appareil.'});
         const staffId=String(req.body?.email||req.body?.staffId||'').trim().toLowerCase();
         const previous=String(req.body?.previousChallengeId||'');
         const priorOrFake=()=>/^[A-Za-z0-9_-]{16,80}$/.test(previous)?previous:newFakeId();
@@ -26527,7 +26541,7 @@ app.post('/api/staff/pin-reset/code/request',async(req,res)=>{
         tenantID=cleanString(profile.tenant.tenantID);
         try{
             const result=await ichefStaffCreatePinResetCode({
-                req,profile,requestedFrom:'SELF_EMAIL_CODE_V214',auditRef:requestRef
+                req,profile,requestedFrom:'SELF_EMAIL_CODE_V214',auditRef:requestRef,recoveryBindingV352:recovery?.binding||''
             });
             if(result?.ok && result.resetId){
                 audit('SMTP_ACCEPTE'); // Acceptation SMTP ≠ distribution en boîte de réception.
@@ -26586,10 +26600,14 @@ app.post('/api/staff/pin-reset/confirm',async(req,res)=>{
            (passwordRequestedV307?!ichefStaffValidPasswordV307(newPasswordV307):!/^\d{4,12}$/.test(newPin))){
             return res.status(400).json({success:false,error:passwordRequestedV307?'Code e-mail ou nouveau mot de passe invalide.':'Code e-mail ou nouveau PIN invalide.'});
         }
+        const recovery=req.body?.recoveryV352===true?ichefStaffRecoveryDeviceV352(req):null;
+        if(req.body?.recoveryV352===true&&(!recovery||!passwordRequestedV307))return res.status(400).json({success:false,error:'Appareil de récupération non reconnu.'});
         const now=new Date();
         const validFilter={
             resetId:challengeId,mode:'EMAIL_CODE',usedAt:null,
-            expiresAt:{$gt:now},attempts:{$lt:5}
+            expiresAt:{$gt:now},attempts:{$lt:5},
+            // Un ancien client ne peut pas valider un nouveau code lié à un appareil.
+            recoveryBindingV352:recovery?recovery.binding:{$in:['',null]}
         };
         const row=await IchefStaffPinReset.findOne(validFilter).lean();
         if(!row)return res.status(401).json({success:false,error:'Code invalide, expiré ou trop de tentatives.'});
@@ -26601,6 +26619,10 @@ app.post('/api/staff/pin-reset/confirm',async(req,res)=>{
         if(!ichefStaffActivationSafeEqual(expected,String(row.codeHash||''))){
             await IchefStaffPinReset.updateOne(validFilter,{$inc:{attempts:1}});
             return res.status(401).json({success:false,error:'Code invalide, expiré ou trop de tentatives.'});
+        }
+        if(recovery){
+            const current=await ichefStaffSmartProfileV351(row.tenantID,row.staffId);
+            if(!current||!ichefStaffTenantEligibleV326(current.tenant)||!ichefStaffActivationSafeEqual(String(row.emailHash||''),ichefStaffPinResetHmac(`RECIPIENT|${ichefStaffProfileEmail(current).toLowerCase()}`)))return res.status(401).json({success:false,error:'Profil modifié. Contactez votre responsable.'});
         }
         // Verrouillage atomique : un OTP validé ne peut être réutilisé simultanément.
         const claim=await IchefStaffPinReset.findOneAndUpdate(
@@ -26634,8 +26656,26 @@ app.post('/api/staff/pin-reset/confirm',async(req,res)=>{
         await IchefStaffPinReset.updateMany({
             tenantID:claim.tenantID,staffId:claim.staffId,usedAt:null
         },{$set:{usedAt:new Date()}});
+        // V352 : la récupération réussie et la session sont deux opérations.
+        // Réutiliser la session Staff officielle uniquement pour un appareil déjà
+        // autorisé. Un appareil nouveau/révoqué suit toujours le parcours normal.
+        if(recovery){
+            try{
+                const fresh=await ichefStaffSmartProfileV351(claim.tenantID,claim.staffId);
+                if(fresh&&ichefStaffTenantEligibleV326(fresh.tenant)&&ichefStaffActivationSafeEqual(String(claim.emailHash||''),ichefStaffPinResetHmac(`RECIPIENT|${ichefStaffProfileEmail(fresh).toLowerCase()}`))){
+                    const trusted=await IchefStaffTrustedDevice.findOneAndUpdate({
+                        tenantID:claim.tenantID,staffId:String(fresh.member.id),deviceHash:recovery.deviceHash,revokedAt:null,
+                        'publicKeyJwk.x':recovery.publicKeyJwk.x,'publicKeyJwk.y':recovery.publicKeyJwk.y
+                    },{$set:{lastUsedAt:new Date(),lastVerifiedAt:new Date()}},{new:true});
+                    if(trusted){
+                        return res.json({...ichefStaffBuildLoginPayload({tenantID:claim.tenantID,member:fresh.member,directoryEntry:fresh.directoryEntry,deviceId:recovery.deviceId,loginIdentifier:claim.staffId,deviceTrusted:true,identityMode:'TRUSTED_DEVICE'}),recoveryCompleted:true});
+                    }
+                }
+            }catch(error){console.warn('[iCHEF STAFF RECOVERY V352] session non ouverte',error?.code||'SESSION_FAILED');}
+        }
         return res.json({
             success:true,safeTenantID:claim.tenantID,staffId:claim.staffId,
+            recoveryCompleted:true,
             message:'Votre nouvel accès est actif. Reconnectez-vous.'
         });
     }catch(error){
