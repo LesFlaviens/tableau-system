@@ -6,13 +6,6 @@
 
 
 
-
-
-
-
-
-
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -20829,7 +20822,7 @@ ${link}
 
 Si iCHEF Staff est déjà installé, passez directement à l'étape 2.
 
-Si le lien ne s'ouvre pas, allez sur ${publicStaffOrigin}/portail-staff.html et entrez manuellement l'identifiant établissement, votre ID collaborateur et ce code d'invitation : ${code}.
+Si le lien ne s'ouvre pas, ouvrez l'application iCHEF Staff installée, choisissez Première activation, saisissez votre e-mail RH ou votre établissement et ID RH, puis demandez un code à 6 chiffres. Pour une ancienne version uniquement, code d'invitation de secours : ${code}.
 
 Invitation valable jusqu'au ${expiryLabel}, à usage unique. Ne partagez jamais ce lien ni ces codes.
 Si vous n'avez pas demandé cette activation, ignorez cet e-mail.
@@ -20873,7 +20866,7 @@ iCHEF Staff`;
       <div style="padding:15px;border:1px solid #5f512e;border-radius:12px;background:#17160f;text-align:center">
         <div style="color:#9fa8ad;font-size:11px;font-weight:700">CODE D’INVITATION (SECOURS)</div>
         <div style="margin-top:7px;color:#efc96a;font-size:23px;font-weight:900;letter-spacing:.14em">${safeCode}</div>
-        <div style="margin-top:8px;color:#8f999f;font-size:11px">Si nécessaire, ouvrez <a style="color:#8fd5fa" href="${safePortal}">iCHEF Staff</a> et saisissez votre établissement, votre ID collaborateur et ce code.</div>
+        <div style="margin-top:8px;color:#8f999f;font-size:11px">Dans la version V351, ouvrez iCHEF Staff installé et demandez directement le code e-mail avec votre identifiant RH ou e-mail. Ce code d’invitation reste utilisable uniquement comme secours dans les anciennes versions.</div>
       </div>
       <div style="margin-top:20px;padding-top:16px;border-top:1px solid #262d31;color:#77838a;font-size:11px;line-height:1.5;text-align:center">Invitation valable jusqu’au ${safeExpiry} · usage unique. Ne transmettez ni lien ni codes.</div>
     </div>
@@ -20915,7 +20908,7 @@ ichefStaffAutoInviteGateSchemaV216.index({tenantID:1,staffId:1},{unique:true});
 const IchefStaffAutoInviteGateV216 = mongoose.models.IchefStaffAutoInviteGateV216 ||
     mongoose.model('IchefStaffAutoInviteGateV216',ichefStaffAutoInviteGateSchemaV216);
 
-async function ichefStaffAutoInviteV216({tenantID,staffId,origin='AUTO_PIN',req=null,actor=null}={}){
+async function ichefStaffAutoInviteV216({tenantID,staffId,origin='AUTO_PIN',req=null,actor=null,smart=false}={}){
     const safeTenant=cleanString(tenantID);
     const safeStaff=String(staffId||'').trim().slice(0,160);
     if(!safeTenant||!safeStaff)return {status:'INVALID'};
@@ -20932,7 +20925,8 @@ async function ichefStaffAutoInviteV216({tenantID,staffId,origin='AUTO_PIN',req=
         tenantID:safeTenant,staffId:safeStaff,usedAt:null,revokedAt:null,
         expiresAt:{$gt:now},lastEmailSentAt:{$gte:recent}
     },{_id:1}).lean();
-    if(duplicate)return {status:'ALREADY_SENT'};
+    if(duplicate)return {status:smart?'READY':'ALREADY_SENT'};
+    if(smart&&await IchefStaffActivation.exists({tenantID:safeTenant,staffId:safeStaff,usedAt:null,revokedAt:null,expiresAt:{$gt:now}}))return {status:'READY'};
 
     // Limite tenant + collaborateur partagée entre toutes les IP/appareils.
     await IchefStaffAutoInviteGateV216.updateOne(
@@ -20973,6 +20967,10 @@ async function ichefStaffAutoInviteV216({tenantID,staffId,origin='AUTO_PIN',req=
         createdAt:now,expiresAt,
         cleanupAt:new Date(expiresAt.getTime()+90*86400000)
     });
+    if(smart){
+        await IchefStaffActivation.updateOne({_id:created._id},{$set:{lastEmailHash:ichefSecurityHash(email)}});
+        return {status:'READY'};
+    }
     try{
         // L'expéditeur construit lui-même l'URL sur un domaine iCHEF de confiance.
         // L'e-mail provient uniquement de la fiche RH serveur.
@@ -23677,6 +23675,7 @@ function ichefStaffTenantEligibleV326(tenant,now=Date.now()){
 function ichefStaffValidPasswordV307(password){
     if(typeof password!=='string')return false;
     const length=Array.from(password).length;
+    if(/^\d{8,12}$/.test(password))return !/^(\d)\1+$/.test(password)&&!'012345678901234567890'.includes(password)&&!'98765432109876543210'.includes(password);
     return length>=8&&length<=15&&Buffer.byteLength(password,'utf8')<=512&&
         /\p{Ll}/u.test(password)&&/\p{Lu}/u.test(password)&&/[\p{P}\p{S}]/u.test(password)&&
         !/[\u0000-\u001f\u007f]/.test(password);
@@ -23713,16 +23712,28 @@ async function ichefStaffPasswordCheckV307(password,row){
     const expected=Buffer.from(row.hash,'hex');
     return nodeCrypto.timingSafeEqual(actual,expected);
 }
+// V351 — quota Mongo par compte, indépendant de l'IP et de l'appareil.
+const ichefStaffNumericQuotaSchemaV351=new mongoose.Schema({_id:String,count:Number,expiresAt:{type:Date,index:{expires:0}}},{versionKey:false});
+const IchefStaffNumericQuotaV351=mongoose.models.IchefStaffNumericQuotaV351||mongoose.model('IchefStaffNumericQuotaV351',ichefStaffNumericQuotaSchemaV351);
+async function ichefStaffNumericAttemptV351(tenantID,staffId){
+    const period=15*60*1000,slot=Math.floor(Date.now()/period);
+    const id=ichefStaffActivationHmac(JSON.stringify(['NUMERIC351',tenantID,staffId,slot]));
+    const filter={_id:id,count:{$lt:12}};
+    let row;
+    try{row=await IchefStaffNumericQuotaV351.findOneAndUpdate(filter,{$inc:{count:1},$setOnInsert:{expiresAt:new Date((slot+2)*period)}},{upsert:true,new:true});}
+    catch(e){if(e?.code!==11000)throw e;row=await IchefStaffNumericQuotaV351.findOneAndUpdate(filter,{$inc:{count:1}},{new:true});}
+    return row? id:null;
+}
 // La connexion existante assure toujours : établissement, compte actif,
 // appareil de confiance, OTP et session. Le nouveau controle intervient AVANT.
 app.post('/api/staff/login',async(req,res,next)=>{
     let tenantID='';
-    const enteredId=String(req.body?.staffId||req.body?.id||'').trim().toLowerCase();
+    const enteredId=String(req.body?.staffId||req.body?.id||'').trim();
     const deviceId=String(req.body?.deviceId||req.headers?.['x-ichef-device']||'').trim();
-    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(enteredId)||enteredId.length>120||!deviceId)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'Identifiant ou mot de passe incorrect.'});
+    if(!enteredId||enteredId.length>160||!deviceId)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'Identifiant ou mot de passe incorrect.'});
     try{
-        const profile=await ichefStaffResolveUniqueEmailV336(enteredId);
-        if(!profile||ichefStaffProfileEmail(profile)!==enteredId)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'E-mail ou mot de passe incorrect.'});
+        const profile=await ichefStaffSmartProfileV351(enteredId.includes('@')?'':req.body?.tenantID,enteredId);
+        if(!profile)return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',error:'E-mail ou mot de passe incorrect.'});
         tenantID=cleanString(profile.tenant.tenantID);
         const staffId=ichefStaffResetCanonicalId(profile);
         const row=await IchefStaffPasswordV307.findOne({tenantID,staffId})
@@ -23736,11 +23747,15 @@ app.post('/api/staff/login',async(req,res,next)=>{
                 error:'Trop de tentatives. Réessayez plus tard.'});
         }
         const supplied=String(req.body?.password??'');
+        const numeric=/^\d{8,12}$/.test(supplied);
+        const quotaId=numeric?await ichefStaffNumericAttemptV351(tenantID,staffId):null;
+        if(numeric&&!quotaId)return res.status(429).json({success:false,code:'STAFF_LOGIN_RATE_LIMITED',error:'Trop de tentatives de PIN. Réessayez après 15 minutes.'});
         if(!await ichefStaffPasswordCheckV307(supplied,row)){
             ichefPinAttemptFailure(req,attemptKey,deviceId);
             return res.status(401).json({success:false,code:'STAFF_LOGIN_INVALID',
                 error:'Identifiant ou mot de passe incorrect.'});
         }
+        if(quotaId)await IchefStaffNumericQuotaV351.updateOne({_id:quotaId,count:{$gt:0}},{$inc:{count:-1}});
         // Transition vers les controles EXISTANTS : le mot de passe n'est
         // jamais écrit en clair dans STAFF_ACCESS / DIRECTORY_MASTER.
         const internalPin=String(profile.member?.pin??'').trim();
@@ -24383,7 +24398,7 @@ app.post(
                 let maskedEmail='';
                 try{
                     const outcome=await ichefStaffAutoInviteV216({
-                        tenantID,staffId:String(member.id),origin:'AUTO_PIN',req
+                        tenantID,staffId:String(member.id),origin:'AUTO_PIN',req,smart:req.body?.smartLogin===true
                     });
                     autoStatus=outcome.status;
                     maskedEmail=outcome.maskedEmail||'';
@@ -24399,7 +24414,9 @@ app.post(
                     staffId:String(member.id),
                     autoInviteStatus:autoStatus,
                     maskedEmail,
-                    error: autoStatus==='SENT'
+                    error: autoStatus==='READY'
+                        ? 'Autorisez cet appareil avec le code de vérification envoyé à votre e-mail RH.'
+                        : autoStatus==='SENT'
                         ? 'Un code d’activation vient d’être envoyé à votre e-mail RH. Saisissez-le pour autoriser cet appareil.'
                         : autoStatus==='ALREADY_SENT'
                         ? 'Une invitation vient d’être envoyée. Consultez votre e-mail RH.'
@@ -25999,6 +26016,45 @@ async function ichefStaffResolveEmailCanonicalV342(tenantID,email){
     return profile;
 }
 
+// V351 — identification exacte, sans rapprochement par nom ou PIN.
+async function ichefStaffSmartProfileV351(tenantID,identifier){
+    const id=String(identifier||'').trim();
+    const tenant=cleanString(tenantID);
+    if(!id||id.length>160)return null;
+    if(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(id)){
+        const profile=await ichefStaffResolveUniqueEmailV336(id.toLowerCase());
+        return profile&&(!tenant||cleanString(profile.tenant.tenantID)===tenant)?profile:null;
+    }
+    if(!tenant||! /^(?:[A-Za-z0-9_-]{1,160})$/.test(id))return null;
+    const candidate=await ichefStaffFindActiveSecurityProfile(tenant,id);
+    if(!candidate||ichefStaffActivationTechnicalId(candidate.member)!==id)return null;
+    const email=ichefStaffProfileEmail(candidate);
+    if(!email)return null;
+    const profile=await ichefStaffResolveUniqueEmailV336(email);
+    return profile&&cleanString(profile.tenant.tenantID)===tenant&&ichefStaffResetCanonicalId(profile)===id?profile:null;
+}
+function ichefStaffSmartTicketV351(activationId,deviceId){
+    return `smart1.${activationId}.${ichefStaffActivationHmac('SMART351|'+activationId+'|'+ichefStaffDeviceHash(deviceId))}`;
+}
+async function ichefStaffSmartCredentialV351(input,deviceId){
+    const ticket=String(input?.smartChallenge||'');
+    let row,profile;
+    if(ticket){
+        const match=/^smart1\.([A-Za-z0-9_-]{16,80})\.([a-f0-9]{64})$/.exec(ticket);
+        if(!match||!ichefStaffActivationSafeEqual(ticket,ichefStaffSmartTicketV351(match[1],deviceId)))return null;
+        row=await IchefStaffActivation.findOne({activationId:match[1],usedAt:null,revokedAt:null,expiresAt:{$gt:new Date()}});
+        if(!row)return null;
+        profile=await ichefStaffSmartProfileV351(row.tenantID,row.staffId);
+    }else{
+        profile=await ichefStaffSmartProfileV351(input?.tenantID,input?.staffId);
+        if(!profile)return null;
+        row=await IchefStaffActivation.findOne({tenantID:cleanString(profile.tenant.tenantID),staffId:ichefStaffResetCanonicalId(profile),usedAt:null,revokedAt:null,expiresAt:{$gt:new Date()}}).sort({createdAt:-1});
+    }
+    if(!row||!profile||ichefStaffResetCanonicalId(profile)!==String(row.staffId)||cleanString(profile.tenant.tenantID)!==row.tenantID)return null;
+    const email=ichefStaffProfileEmail(profile);
+    if(!email||(row.lastEmailHash&&row.lastEmailHash!==ichefSecurityHash(email)))return null;
+    return {ok:true,row,profile};
+}
 async function ichefStaffResolveUniqueEmailV336(value){
     const email=String(value||'').trim().toLowerCase();
     if(email.length>120||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return null;
@@ -26434,9 +26490,11 @@ app.post('/api/staff/pin-reset/code/request',async(req,res)=>{
     try{
         let tenantID='';
         const staffId=String(req.body?.email||req.body?.staffId||'').trim().toLowerCase();
+        const previous=String(req.body?.previousChallengeId||'');
+        const priorOrFake=()=>/^[A-Za-z0-9_-]{16,80}$/.test(previous)?previous:newFakeId();
         if(staffId.length>120||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(staffId)){
             audit('IDENTIFIANTS_MANQUANTS');
-            return generic(newFakeId());
+            return generic(priorOrFake());
         }
         if(!ichefStaffResetMailer()){
             audit('SMTP_NON_CONFIGURE');
@@ -26451,7 +26509,7 @@ app.post('/api/staff/pin-reset/code/request',async(req,res)=>{
         if(!ichefStaffPinTestNoSendLimitV306(tenantID)){
             if(Date.now()-last<60000){
                 audit('ATTENTE_60_SECONDES');
-                return generic(newFakeId());
+                return generic(priorOrFake());
             }
             ichefStaffPinResetBuckets.set(key,Date.now());
         }
@@ -26461,10 +26519,10 @@ app.post('/api/staff/pin-reset/code/request',async(req,res)=>{
             }
         }
         if(ichefStaffPinTestNoSendLimitV306(tenantID))audit('MODE_TEST_ENVOIS_SANS_QUOTA');
-        const profile=await ichefStaffResolveUniqueEmailV336(staffId);
+        const profile=await ichefStaffSmartProfileV351(tenantID,staffId);
         if(!profile){
             audit('COMPTE_INTROUVABLE_OU_NON_ACTIF');
-            return generic(newFakeId());
+            return generic(priorOrFake());
         }
         tenantID=cleanString(profile.tenant.tenantID);
         try{
@@ -26479,7 +26537,7 @@ app.post('/api/staff/pin-reset/code/request',async(req,res)=>{
         }catch(error){
             audit('ERREUR_ENVOI',{errorCode:String(error?.code||'SMTP_ERROR').slice(0,80)});
         }
-        return generic(newFakeId());
+        return generic(priorOrFake());
     }catch(error){
         audit('ERREUR_SERVEUR',{errorCode:String(error?.code||'ERROR').slice(0,80)});
         return generic(newFakeId());
@@ -26743,27 +26801,42 @@ app.post('/api/staff/activation/inspect',async(req,res)=>{
 // Le destinataire vient de la fiche RH, jamais de la requete cliente.
 app.post('/api/staff/activation/email/request',async(req,res)=>{
     let locked=null,lockId='';
+    const smart=req.body?.smart===true;
+    let smartTicket='';
+    const generic=()=>res.json({success:true,smartChallenge:smartTicket,message:'Si votre accès RH est autorisé, un code est envoyé à votre adresse enregistrée.'});
     try{
         res.setHeader('Cache-Control','no-store');
         const deviceId=String(req.body?.deviceId||req.headers?.['x-ichef-device']||'').trim().slice(0,180);
         if(!deviceId)return res.status(400).json({success:false,error:'Appareil non identifié.'});
+        if(smart){
+            if(req.headers?.['x-ichef-device']&&String(req.headers['x-ichef-device']).trim()!==deviceId)return res.status(401).json({success:false,error:'Appareil non reconnu.'});
+            if(ichefStaffRequestRequiresInstalledPwa(req)&&!ichefStaffRequestIsPwa(req))return res.status(428).json({success:false,error:'Ouvrez iCHEF Staff installé.'});
+            const previous=String(req.body?.smartChallenge||'');
+            const fake=Buffer.from(ichefStaffActivationHmac(JSON.stringify(['FAKE351',cleanString(req.body?.tenantID),String(req.body?.staffId||'').trim(),ichefStaffDeviceHash(deviceId)])).slice(0,36),'hex').toString('base64url');
+            smartTicket=/^smart1\.[A-Za-z0-9_-]{16,80}\.[a-f0-9]{64}$/.test(previous)?previous:ichefStaffSmartTicketV351(fake,deviceId);
+        }
         const attemptKey=`staff-activation-email-request-${ichefStaffDeviceHash(deviceId).slice(0,20)}`;
         const attempt=ichefPinAttemptCheck(req,attemptKey,deviceId);
         if(!attempt.ok)return res.status(429).json({success:false,error:'Trop de demandes. Réessayez plus tard.'});
-        const credential=await ichefStaffActivationLoadCredential(req.body||{});
-        if(!credential.ok){
+        const credential=smart?await ichefStaffSmartCredentialV351(req.body,deviceId):await ichefStaffActivationLoadCredential(req.body||{});
+        if(!credential?.ok){
+            if(smart){ichefPinAttemptFailure(req,attemptKey,deviceId);return generic();}
             console.info('[iCHEF STAFF ACTIVATION V344] INVITATION_OU_PROFIL_REFUSE');
             ichefPinAttemptFailure(req,attemptKey,deviceId);
             return res.status(401).json({success:false,error:'Activation invalide ou expirée.'});
         }
         ichefPinAttemptSuccess(req,attemptKey,deviceId);
+        if(smart)smartTicket=ichefStaffSmartTicketV351(credential.row.activationId,deviceId);
         const email=ichefStaffProfileEmail(credential.profile);
         if(!email)console.info('[iCHEF STAFF ACTIVATION V344] EMAIL_RH_ABSENT');
+        if(smart&&!email)return generic();
         if(!email)return res.status(428).json({success:false,code:'STAFF_ACTIVATION_EMAIL_REQUIRED',error:'Adresse e-mail absente de la fiche RH.'});
         const mail=ichefStaffResetMailer();
         if(!mail)console.info('[iCHEF STAFF ACTIVATION V344] SMTP_NON_CONFIGURE');
+        if(smart&&!mail)return generic();
         if(!mail)return res.status(503).json({success:false,code:'STAFF_ACTIVATION_SMTP_NOT_CONFIGURED',error:'Messagerie iCHEF SMTP non configurée.'});
         if(Number(credential.row.emailOtpSentCount||0)>=8){
+            if(smart)return generic();
             return res.status(429).json({success:false,code:'STAFF_ACTIVATION_EMAIL_LIMIT',error:'Nombre maximal d’envois atteint. Demandez une nouvelle invitation.'});
         }
         const now=new Date(),cooldown=new Date(now.getTime()-60_000),stale=new Date(now.getTime()-120_000);
@@ -26772,18 +26845,21 @@ app.post('/api/staff/activation/email/request',async(req,res)=>{
         locked=await IchefStaffActivation.findOneAndUpdate({
             _id:credential.row._id,usedAt:null,revokedAt:null,expiresAt:{$gt:now},
             $and:[
+                {$or:[{lockedAt:null},{lockedAt:{$lt:stale}}]},
                 {$or:[{emailOtpSentAt:null},{emailOtpSentAt:{$lt:cooldown}}]},
                 {$or:[{emailOtpLockAt:null},{emailOtpLockAt:{$lt:stale}}]},
                 {$or:[{emailOtpSentCount:{$lt:8}},{emailOtpSentCount:{$exists:false}}]}
             ]
         },{$set:{emailOtpLockAt:now,emailOtpLockBy:lockId}},{new:true});
         if(!locked){
+            if(smart)return generic();
             res.setHeader('Retry-After','60');
             return res.status(429).json({success:false,code:'STAFF_ACTIVATION_EMAIL_COOLDOWN',error:'Un code a déjà été demandé. Patientez une minute avant un nouvel envoi.'});
         }
         const code=String(nodeCrypto.randomInt(0,1000000)).padStart(6,'0');
         const hash=ichefStaffActivationHmac(`EMAIL_OTP_V190|${locked.activationId}|${deviceHash}|${email.toLowerCase()}|${code}`);
         const expiresAt=new Date(Math.min(Date.now()+600000,new Date(locked.expiresAt).getTime()));
+        if(smart&&expiresAt.getTime()<=Date.now())return generic();
         if(expiresAt.getTime()<=Date.now())return res.status(410).json({success:false,error:'Invitation expirée. Demandez-en une nouvelle.'});
         const rawName=String(ichefStaffActivationDisplayName(credential.profile.member)||'Collaborateur').slice(0,160);
         const safeName=rawName.replace(/[<>&"]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
@@ -26793,7 +26869,7 @@ app.post('/api/staff/activation/email/request',async(req,res)=>{
             text:`Bonjour ${rawName},\n\nVotre code de vérification iCHEF Staff : ${code}\n\nCe code est valable 10 minutes sur cet appareil. Ne le partagez pas. Si vous n'avez rien demandé, ignorez cet e-mail.`,
             html:`<div style="font-family:Arial,sans-serif;background:#11181c;color:#fff;padding:24px;border-radius:12px"><h2 style="color:#e9bc54">iCHEF STAFF</h2><p>Bonjour ${safeName},</p><p>Voici votre code de vérification :</p><div style="font-size:30px;letter-spacing:8px;text-align:center;padding:18px;background:#20282e;border-radius:10px">${code}</div><p style="color:#aeb8bd;font-size:13px">Expire dans 10 minutes. À utiliser sur cet appareil uniquement.</p></div>`
         });
-        if(info?.rejected?.includes(email))throw new Error('Adresse refusée par SMTP.');
+        if(!Array.isArray(info?.accepted)||!info.accepted.some(x=>String(x).toLowerCase()===email.toLowerCase())||info?.rejected?.includes(email))throw new Error('Adresse refusée par SMTP.');
         const saved=await IchefStaffActivation.updateOne({
             _id:locked._id,emailOtpLockBy:lockId,usedAt:null,revokedAt:null,expiresAt:{$gt:new Date()}
         },{
@@ -26805,9 +26881,11 @@ app.post('/api/staff/activation/email/request',async(req,res)=>{
         if(saved.matchedCount!==1)throw new Error('Invitation expirée pendant l’envoi.');
         locked=null;
         console.info('[iCHEF STAFF ACTIVATION V344] SMTP_ACCEPTE');
+        if(smart)return generic();
         return res.json({success:true,sent:true,maskedEmail:ichefStaffMaskEmail(email),expiresAt});
     }catch(error){
         console.error('[iCHEF STAFF ACTIVATION V344] ERREUR_ENVOI',String(error?.code||'SMTP_ERROR').slice(0,80));
+        if(smart&&smartTicket)return generic();
         return res.status(503).json({success:false,code:'STAFF_ACTIVATION_EMAIL_SEND_FAILED',error:'Envoi e-mail indisponible. Vérifiez la messagerie iCHEF ou réessayez.'});
     }finally{
         if(locked?._id){
@@ -26984,26 +27062,27 @@ app.post('/api/staff/activation/complete',async(req,res)=>{
                 .replace(/\D/g,'')
                 .slice(0,10);
 
-        const qrMode=
-            Boolean(qrToken);
+        const qrMode=Boolean(qrToken);
+        const smartMode=Boolean(req.body?.smartChallenge);
+        if(smartMode&&req.headers?.['x-ichef-device']&&String(req.headers['x-ichef-device']).trim()!==deviceId)return res.status(401).json({success:false,error:'Appareil non reconnu.'});
 
         if(
             !deviceId ||
             (passwordRequestedV307 ? !ichefStaffValidPasswordV307(newPasswordV307) : !/^\d{4,12}$/.test(newPin)) ||
-            (!qrMode && activationCode.length<6)
+            (!qrMode && !smartMode && activationCode.length<6)
         ){
             return res.status(400).json({
                 success:false,
                 error:
                     (passwordRequestedV307 ? !ichefStaffValidPasswordV307(newPasswordV307) : !/^\d{4,12}$/.test(newPin))
                         ? (passwordRequestedV307
-                            ? 'Choisissez un mot de passe de 8 à 15 caractères, dont une minuscule, une majuscule et un caractère spécial.'
+                            ? 'Choisissez un PIN personnel de 8 à 12 chiffres non trivial, ou un mot de passe de 8 à 15 caractères avec majuscule, minuscule et caractère spécial.'
                             : 'Choisissez un PIN personnel de 4 à 12 chiffres.')
                         : 'Saisissez le code d’activation reçu par e-mail.'
             });
         }
 
-        const credential=
+        const credential=smartMode?await ichefStaffSmartCredentialV351(req.body,deviceId):
             qrMode
                 ? await ichefStaffActivationLoadCredential({
                     token:qrToken
@@ -27014,7 +27093,7 @@ app.post('/api/staff/activation/complete',async(req,res)=>{
                     activationCode
                   });
 
-        if(!credential.ok){
+        if(!credential?.ok){
             return res.status(401).json({
                 success:false,
                 error:'Activation invalide ou expirée.'
@@ -27061,7 +27140,7 @@ app.post('/api/staff/activation/complete',async(req,res)=>{
             return res.status(401).json({success:false,code:'STAFF_ACTIVATION_EMAIL_CODE_INVALID',error:'Code de vérification e-mail incorrect ou expiré.'});
         }
         ichefPinAttemptSuccess(req,attemptKey,deviceId);
-        const identityMode=qrMode?'QR_EMAIL_VERIFIED':'EMAIL_ACTIVATION_VERIFIED';
+        const identityMode=smartMode?'EMAIL_ACTIVATION_VERIFIED':qrMode?'QR_EMAIL_VERIFIED':'EMAIL_ACTIVATION_VERIFIED';
         const verifiedVia='EMAIL'; // OTP e-mail prouvé, quel que soit le parcours
 
         const publicKeyJwk=
@@ -27096,10 +27175,11 @@ app.post('/api/staff/activation/complete',async(req,res)=>{
                         usedAt:null,
                         revokedAt:null,
                         expiresAt:{$gt:now},
-                        $or:[
-                            {lockedAt:null},
-                            {lockedAt:{$lt:staleLock}}
-                        ]
+                        emailOtpCodeHash:expectedCodeHash,emailOtpDeviceHash:expectedDeviceHash,
+                        emailOtpAddressHash:ichefSecurityHash(verifiedEmail.toLowerCase()),
+                        emailOtpExpiresAt:{$gt:now},emailOtpFailures:{$lt:8},
+                        $and:[{$or:[{lockedAt:null},{lockedAt:{$lt:staleLock}}]},
+                              {$or:[{emailOtpLockAt:null},{emailOtpLockAt:{$lt:staleLock}}]}]
                     },
                     {
                         $set:{
@@ -27119,6 +27199,10 @@ app.post('/api/staff/activation/complete',async(req,res)=>{
             });
         }
 
+        if(smartMode){
+            const current=await ichefStaffSmartProfileV351(lockedRow.tenantID,lockedRow.staffId);
+            if(!current||ichefStaffProfileEmail(current)!==verifiedEmail)throw new Error('Profil modifié pendant activation.');
+        }
         const activationAliases=[
             ...ichefStaffActivationAliases(
                 credential.profile.member || {}
