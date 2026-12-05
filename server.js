@@ -10566,6 +10566,17 @@ console.error('[iCHEF V14 SuperAdmin module]', error?.message || error);
 return res.status(500).json({ success:false, error:error?.message || 'Ouverture du module impossible.' });
 }
 });
+// V354 — PIN établissement : écriture unique et atomique (Tour / Administration).
+function ichefV354ValidClientPin(pin) {
+    return typeof pin === 'string' && /^\d{4,9}$/.test(pin) && !['0000','1234'].includes(pin);
+}
+async function ichefV354WriteClientPin(tenantID, newPin, oldPin) {
+    const filter = { tenantID };
+    if (oldPin !== undefined) filter.pin = oldPin;
+    return Tenant.findOneAndUpdate(filter, {
+        $set: { pin: newPin, registeredDevices: [] }
+    }, { new: true, projection: { _id: 1 } }).lean();
+}
 app.post('/api/admin-action', async (req, res) => {
 if (!process.env.MASTER_KEY) {
 return res.status(503).json({
@@ -10612,8 +10623,13 @@ await ichefRecomputeStripeScreenLimit(safeID, 'tour-set-base-screens');
 else if (action === 'set_max_staff' && manualMaxStaff) {
 await Tenant.findOneAndUpdate({ tenantID: safeID }, { maxStaff: parseInt(manualMaxStaff) });
 }
-else if (action === 'set_pin' && manualPin) {
-await Tenant.findOneAndUpdate({ tenantID: safeID }, { pin: manualPin.trim(), registeredDevices: [] });
+else if (action === 'set_pin') {
+const nextPin = typeof manualPin === 'string' ? manualPin.trim() : '';
+if (!safeID || !ichefV354ValidClientPin(nextPin)) {
+return res.status(400).json({ success:false, error:'PIN invalide (4 à 9 chiffres, hors codes trop simples).' });
+}
+const updated = await ichefV354WriteClientPin(safeID, nextPin);
+if (!updated) return res.status(404).json({ success:false, error:'Établissement introuvable.' });
 }
 else if (action === 'set_addons' && Array.isArray(addons)) {
 const tenant =
@@ -17110,14 +17126,31 @@ res.json({ success: true });
 });
 app.post('/api/update-master-pin', async (req, res) => {
 try {
-const { tenantID, oldPin, newPin } = req.body;
-const tenant = await Tenant.findOne({ tenantID: cleanString(tenantID) });
-if (!tenant || tenant.pin !== oldPin) return res.status(403).json({ success: false, error: "Ancien code PIN invalide." });
-tenant.pin = newPin;
-tenant.registeredDevices = [];
-await tenant.save();
-res.json({ success: true });
-} catch(e) { res.status(500).json({ success: false }); }
+res.setHeader('Cache-Control', 'no-store');
+const { tenantID, oldPin, newPin } = req.body || {};
+const safeID = cleanString(tenantID);
+if (!safeID || !ichefV354ValidClientPin(newPin)) {
+return res.status(400).json({ success:false, error:'PIN invalide (4 à 9 chiffres, hors codes trop simples).' });
+}
+if (typeof oldPin !== 'string' || !/^\d{4,12}$/.test(oldPin)) {
+return res.status(403).json({ success:false, code:'CLIENT_PIN_INVALID', error:'Ancien code PIN invalide.' });
+}
+// Même protection de tentatives que la connexion existante, séparée par opération.
+const attemptDevice = 'v354-client-pin-change';
+const attempt = ichefPinAttemptCheck(req, safeID, attemptDevice);
+if (!attempt.ok) {
+res.setHeader('Retry-After', String(Math.max(1, Math.ceil(Number(attempt.retryAfterMs || 0) / 1000))));
+return res.status(429).json({ success:false, code:'PIN_RATE_LIMITED', error:'Trop de tentatives. Réessayez dans quelques minutes.' });
+}
+const updated = await ichefV354WriteClientPin(safeID, newPin, oldPin);
+if (!updated) {
+ichefPinAttemptFailure(req, safeID, attemptDevice);
+return res.status(403).json({ success:false, code:'CLIENT_PIN_INVALID', error:'Ancien code PIN invalide.' });
+}
+ichefPinAttemptSuccess(req, safeID, attemptDevice);
+await ichefWriteMasterAudit({ tenantID:safeID, action:'CLIENT_SET_PIN', reason:'Modification depuis Administration client' });
+return res.json({ success:true });
+} catch(e) { return res.status(500).json({ success:false, error:'Modification du PIN non confirmée. Reconnectez-vous pour vérifier.' }); }
 });
 app.post('/api/fiscal-file/full', async (req, res) => {
 try {
