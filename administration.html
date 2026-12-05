@@ -1,5 +1,9 @@
 
 
+
+POUR le server ta fait attention au connexion et fonction et sécuriter
+
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -140,6 +144,39 @@
             }
 
             return pin;
+        }
+
+        // V354 — synchronisation des copies historiques du PIN partenaire.
+        function ichefV354ForgetRejectedPin(tenantID, rejectedPin) {
+            const tenant = String(tenantID || '').trim().toLowerCase();
+            const sessionTenant = String(sessionStorage.getItem('ichef_partner_tenant') || '').trim().toLowerCase();
+            const localTenant = String(localStorage.getItem('ichef_tenant_id') || '').trim().toLowerCase();
+            const rejected = String(rejectedPin || '').trim();
+            if (!rejected || !tenant) return;
+            const sessionPin = String(sessionStorage.getItem('ichef_partner_pin') || '').trim();
+            if ((!sessionTenant || sessionTenant === tenant) && (!sessionPin || sessionPin === rejected)) {
+                ['ichef_partner_pin','ichef_partner_authenticated','ichef_partner_tenant','ichef_partner_role',
+                 'ichef_partner_handoff_at','ichef_partner_origin','ichef_login_context','ichef_csrf_token']
+                    .forEach(key => sessionStorage.removeItem(key));
+                ichefDeleteHandoffCookie();
+            }
+            if (!localTenant || localTenant === tenant) {
+                ['ichef_master_pin','pin'].forEach(key => {
+                    if (String(localStorage.getItem(key) || '').trim() === rejected) localStorage.removeItem(key);
+                });
+            }
+        }
+        function ichefV354StoreUpdatedPin(tenantID, newPin, oldPin) {
+            const tenant = String(tenantID || '').trim().toLowerCase();
+            const localTenant = String(localStorage.getItem('ichef_tenant_id') || '').trim().toLowerCase();
+            sessionStorage.setItem('ichef_partner_pin', newPin);
+            sessionStorage.setItem('ichef_partner_tenant', tenant);
+            if (!localTenant || localTenant === tenant) {
+                localStorage.setItem('ichef_tenant_id', tenant);
+                localStorage.setItem('ichef_master_pin', newPin);
+                if (localStorage.getItem('pin') === oldPin) localStorage.setItem('pin', newPin);
+            }
+            ichefDeleteHandoffCookie();
         }
 
         // 🔒 SÉCURITÉ : identifiant d’écran UNIQUE partagé avec connexionpartenaire.
@@ -328,6 +365,9 @@
                 if(!data.success) {
                     const authError = String(data.error || "ACCÈS REFUSÉ (Limite d'écrans atteinte ou compte invalide).");
                     console.error('[iCHEF AUTH] Revalidation refusée :', authError);
+                    if (res.status === 401 && (data.code === 'CLIENT_PIN_INVALID' || /Code PIN incorrect|Session PAD\/Téléphone invalide/i.test(authError))) {
+                        ichefV354ForgetRejectedPin(window.tenantID, pin);
+                    }
                     sessionStorage.setItem('ichef_last_auth_error', authError);
                     window.location.replace(`${window.ICHEF_FRONTEND_URL}/connexionpartenaire.html?reason=verify&build=14&tenantID=${encodeURIComponent(window.tenantID || '')}`);
                     return;
@@ -3052,11 +3092,15 @@ body:has(.ms-detail){background:#f3f6fb!important}.ms-detail{background:transpar
                     });
                     
                     const data = await res.json();
-                    if (data.success) {
-                        localStorage.setItem('ichef_master_pin', newPin);
+                    if (res.ok && data.success === true) {
+                        ichefV354StoreUpdatedPin(this.tenantID, newPin, this.masterPin);
                         this.masterPin = newPin;
-                        alert("✅ Code PIN synchronisé et mis à jour avec succès. Attention : Toutes les sessions actives ont été déconnectées par sécurité.");
+                        alert("✅ PIN établissement enregistré sur le serveur. Les appareils enregistrés ont été réinitialisés. Utilisez le nouveau PIN lors des prochaines connexions.");
                         this.loadScreenStats();
+                    } else if (res.status === 403 && (data.code === 'CLIENT_PIN_INVALID' || data.error === 'Ancien code PIN invalide.')) {
+                        ichefV354ForgetRejectedPin(this.tenantID, this.masterPin);
+                        alert("Le PIN de cet établissement n’est plus valide. Reconnectez-vous avec le PIN actuel.");
+                        window.location.replace(`${window.ICHEF_FRONTEND_URL}/connexionpartenaire.html?reason=verify&tenantID=${encodeURIComponent(this.tenantID)}`);
                     } else {
                         alert("Erreur : " + (data.error || "Mise à jour refusée par le serveur."));
                     }
@@ -3478,6 +3522,10 @@ const observer=new MutationObserver(ready);observer.observe(list,{childList:true
 })();</script>
 </body>
 </html>
+
+
+
+
 
 
 
