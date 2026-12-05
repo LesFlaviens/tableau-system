@@ -3,6 +3,12 @@
 
 
 
+
+
+
+
+
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -2283,6 +2289,24 @@ app.get('/ichef-staff-512.png', (req, res) => {
             }
         }
     );
+});
+
+// iCHEF V353 Mobile — Digital Asset Links, public certificate only.
+// Route exacte : ne rend aucun autre fichier caché accessible.
+app.get('/.well-known/assetlinks.json', (req, res) => {
+    const host = String(req.hostname || '').toLowerCase();
+    const packageName = host === 'staff.ichef.ch' ? 'ch.ichef.staff'
+        : host === 'os.ichef.ch' ? 'ch.ichef.timetrust' : null;
+    if (!packageName) return res.status(404).end();
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json([{
+        relation: ['delegate_permission/common.handle_all_urls'],
+        target: {
+            namespace: 'android_app',
+            package_name: packageName,
+            sha256_cert_fingerprints: ["B7:46:0F:70:35:46:82:58:F4:6D:92:BF:03:8D:65:03:F7:45:90:B0:4D:E3:0F:FA:73:EE:6E:C0:8F:20:E7:96"]
+        }
+    }]);
 });
 
 app.use(express.static(__dirname, {
