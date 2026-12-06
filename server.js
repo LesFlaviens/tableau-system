@@ -6,9 +6,6 @@
 
 
 
-
-
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -40631,6 +40628,170 @@ app.get('/api/haccp/inspection/public',async(req,res)=>{
  }catch(_){return res.status(503).json({success:false,error:'Lecture indisponible.'})}
 });
 
+
+// === iCHEF V355B — PILOTE ISOLE TESTENFC (désactivé par défaut) ===
+// Pas de jeton OPS_MASTER, pas de pont PIN, pas d'accès aux modules historiques.
+function ichefV355BCreate({crypto, collection, loadTenant, mailCode, masterValid, audit, enabled, secret, now=Date.now}) {
+    const tenantID='testenfc';
+    const fail=(status,error,code='V355B_REFUSED')=>Object.assign(new Error(error),{status,code});
+    const random=()=>crypto.randomBytes(32).toString('hex');
+    const digest=v=>crypto.createHash('sha256').update(v).digest('hex');
+    const mac=v=>crypto.createHmac('sha256',secret()).update(v).digest('hex');
+    const eq=(a,b)=>typeof a==='string'&&typeof b==='string'&&a.length===b.length&&crypto.timingSafeEqual(Buffer.from(a),Buffer.from(b));
+    const valid=p=>typeof p==='string'&&p.length<=36&&[...p].length>=6&&[...p].length<=18&&/\p{Lu}/u.test(p)&&/\p{Ll}/u.test(p)&&/[0-9]/.test(p)&&/[\p{P}\p{S}]/u.test(p)&&!/[\p{C}\p{Zl}\p{Zp}]/u.test(p);
+    // scrypt salé, 32 MiB de mémoire, une opération à la fois sur le processus.
+    let hashing=false;
+    async function derive(p,salt){
+        if(hashing)throw fail(429,'Serveur occupé. Réessayez dans quelques instants.');
+        hashing=true;
+        try{return await new Promise((ok,no)=>crypto.scrypt(p,Buffer.from(salt,'hex'),32,{N:32768,r:8,p:3,maxmem:64*1024*1024},(e,k)=>e?no(e):ok(k.toString('hex'))));}finally{hashing=false;}
+    }
+    async function hash(p){const salt=crypto.randomBytes(16).toString('hex');return {salt,hash:await derive(p,salt)};}
+    async function check(p,r){return valid(p)&&r&&/^[a-f0-9]{32}$/.test(r.salt)&&/^[a-f0-9]{64}$/.test(r.hash)&&eq(await derive(p,r.salt),r.hash);}
+    function assert(condition,status,msg,code){if(!condition)throw fail(status,msg,code);}
+    function device(b){assert(typeof b.deviceId==='string'&&/^v355b_[a-f0-9]{32}$/.test(b.deviceId),400,'Identifiant appareil invalide.');return b.deviceId;}
+    function installed(b){assert(b.installed===true,403,'Ouvrez iCHEF OS depuis son icône.','INSTALL_REQUIRED');}
+    function deviceType(b){return ['ordinateur','tablette','telephone','inconnu'].includes(b.deviceType)?b.deviceType:'inconnu';}
+    async function get(id){return collection().findOne({_id:id});}
+    async function commit(old,fields,id='state'){
+        const c=collection();
+        if(!old){try{await c.insertOne({_id:id,rev:1,...fields});return;}catch(e){if(e.code!==11000)throw e;}}
+        else{const r=await c.updateOne({_id:id,rev:old.rev},{$set:fields,$inc:{rev:1}});if(r.modifiedCount===1)return;}
+        throw fail(409,'Une autre opération est en cours. Réessayez.','CONCURRENT');
+    }
+    // Limites persistantes par catégorie sur ce pilote unique, sans dépendance au deviceId.
+    async function limit(id,max,period){
+        for(let i=0;i<5;i++){
+            const old=await get('rate:'+id), t=now();
+            const same=old&&old.until>t;
+            if(same&&old.count>=max)throw fail(429,'Trop de tentatives. Réessayez plus tard.','RATE_LIMIT');
+            try{await commit(old,{count:same?old.count+1:1,until:same?old.until:t+period},'rate:'+id);return;}catch(e){if(e.code!=='CONCURRENT')throw e;}
+        }
+        throw fail(429,'Serveur occupé. Réessayez.');
+    }
+    const empty={stage:'pending',temporary:null,tempUntil:0,password:null,challenge:null,devices:[],sessions:[],activatedAt:null,lastLogin:null};
+    function summary(s){return {stage:s?.stage||'not_created',activatedAt:s?.activatedAt||null,lastLogin:s?.lastLogin||null,devices:(s?.devices||[]).map(d=>({id:d.id,type:d.type,firstSeen:d.firstSeen,lastSeen:d.lastSeen,installedReportedAt:d.installedReportedAt||null})),sessionCount:(s?.sessions||[]).filter(x=>x.expires>now()).length};}
+    function newDevice(s,b,id,t){
+        const ds=(s.devices||[]).slice();const i=ds.findIndex(d=>d.id===id);
+        const row={id,type:deviceType(b),firstSeen:i<0?t:ds[i].firstSeen,lastSeen:t,installedReportedAt:b.installed===true?t:(i<0?null:ds[i].installedReportedAt)};
+        if(i<0){assert(ds.length<5,403,'Limite pilote de 5 appareils atteinte. Contactez iCHEF.','DEVICE_LIMIT');ds.push(row);}else ds[i]=row;
+        return ds;
+    }
+    async function run(b){
+        assert(enabled()&&typeof secret()==='string'&&secret().length>=32,503,'Pilote V355B désactivé.','PILOT_DISABLED');
+        assert(b&&b.tenantID===tenantID,403,'Pilote réservé à TESTENFC.');
+        const action=b.action;
+        assert(['master_status','master_issue','master_revoke','request','complete','login','session','logout'].includes(action),400,'Action inconnue.');
+        const master=action.startsWith('master_');
+        await limit(master?'master':action==='session'||action==='logout'?'session':'auth',master?30:action==='session'||action==='logout'?120:20,60_000);
+        if(master)assert(masterValid(b.masterKey),401,'Accès refusé.');
+        const tenant=await loadTenant(tenantID);
+        assert(tenant&&tenant.status==='ACTIF'&&!tenant.archivedAt&&(!tenant.demoExpiration||new Date(tenant.demoExpiration).getTime()>now()),403,'Établissement indisponible.');
+        const email=String(tenant.email||'').trim().toLowerCase();
+        assert(/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(email),409,'Adresse e-mail de contact à vérifier dans la Tour.');
+        const s=await get('state'),t=now();
+        if(action==='master_status')return {success:true,...summary(s),emailMatches:!s||s.email===email};
+        if(action==='master_issue'){
+            // Génération aléatoire; affichage unique, jamais stocké en clair.
+            const temporaryPassword='A!7'+crypto.randomBytes(7).toString('hex');
+            const temporary=await hash(temporaryPassword);
+            await commit(s,{...empty,temporary,tempUntil:t+86400000,email,sendDay:s?.sendDay||'',sendCount:s?.sendCount||0});
+            await audit('V355B_PILOT_ISSUE');
+            return {success:true,temporaryPassword,expiresAt:t+86400000};
+        }
+        assert(s&&s.email===email,409,'Activation pilote indisponible. Contactez iCHEF.');
+        if(action==='master_revoke'){
+            const id=device(b);
+            await commit(s,{devices:s.devices.filter(d=>d.id!==id),sessions:s.sessions.filter(x=>x.device!==id),challenge:s.challenge?.device===id?null:s.challenge});
+            await audit('V355B_PILOT_DEVICE_REVOKED');return {success:true};
+        }
+        const id=device(b);
+        if(action==='request'){
+            const purpose=b.purpose;
+            assert(['activate','recover','new_device'].includes(purpose),400,'Demande incorrecte.');
+            if(purpose==='activate'){
+                installed(b);assert(s.stage==='pending'&&s.tempUntil>t,403,'Activation indisponible.');
+                assert(await check(b.password,s.temporary),401,'Accès refusé.');
+            }else if(purpose==='new_device'){
+                installed(b);assert(s.stage==='active'&&!s.devices.some(d=>d.id===id),403,'Demande indisponible.');
+                assert(await check(b.password,s.password),401,'Accès refusé.');
+                assert(s.devices.length<5,403,'Limite pilote atteinte.','DEVICE_LIMIT');
+            }else{
+                // Pas d'OTP ni de reset pour un compte jamais activé.
+                assert(s.stage==='active',403,'Récupération indisponible. Contactez iCHEF.');
+            }
+            const day=new Date(t).toISOString().slice(0,10), count=s.sendDay===day?s.sendCount||0:0;
+            assert(count<5,429,'Maximum de 5 demandes de code par jour atteint.','EMAIL_LIMIT');
+            assert(!s.challenge||t-s.challenge.createdAt>=60000,429,'Attendez une minute avant de demander un autre code.');
+            const code=String(crypto.randomInt(0,1000000)).padStart(6,'0'),nonce=random();
+            const challenge={purpose,device:id,nonce,hash:mac(`${nonce}:${purpose}:${id}:${code}`),createdAt:t,expires:t+600000,attempts:0};
+            await commit(s,{challenge,sendDay:day,sendCount:count+1});
+            try{await mailCode(email,code,purpose);}catch(_){throw fail(503,'Envoi e-mail indisponible. Contactez iCHEF.');}
+            return {success:true};
+        }
+        if(action==='complete'){
+            const c=s.challenge;
+            assert(c&&c.device===id&&c.purpose===b.purpose&&c.expires>t&&c.attempts<5,403,'Code expiré ou indisponible. Demandez un nouveau code.');
+            if(!/^\d{6}$/.test(String(b.code||''))||!eq(mac(`${c.nonce}:${c.purpose}:${id}:${b.code}`),c.hash)){
+                await commit(s,{challenge:{...c,attempts:c.attempts+1}});throw fail(401,'Code incorrect.');
+            }
+            if(c.purpose==='new_device'){
+                installed(b);assert(s.stage==='active',403,'Compte indisponible.');
+                await commit(s,{challenge:null,devices:newDevice(s,b,id,t)});
+            }else{
+                if(c.purpose==='activate'){installed(b);assert(s.stage==='pending'&&s.tempUntil>t,403,'Invitation expirée.');}
+                else assert(s.stage==='active',403,'Compte indisponible.');
+                assert(valid(b.newPassword)&&b.newPassword===b.confirm,400,'Mot de passe non conforme ou confirmation différente.');
+                assert(!await check(b.newPassword,c.purpose==='activate'?s.temporary:s.password),400,'Choisissez un mot de passe différent.');
+                const password=await hash(b.newPassword);
+                await commit(s,{stage:'active',temporary:null,tempUntil:0,password,challenge:null,sessions:[],activatedAt:s.activatedAt||t,devices:c.purpose==='activate'?newDevice(s,b,id,t):s.devices});
+            }
+            await audit(c.purpose==='activate'?'V355B_PILOT_ACTIVATED':c.purpose==='recover'?'V355B_PILOT_PASSWORD_RESET':'V355B_PILOT_DEVICE_VERIFIED');
+            return {success:true};
+        }
+        assert(s.stage==='active',403,'Compte pilote non activé.');
+        if(action==='login'){
+            assert(await check(b.password,s.password),401,'Accès refusé.');
+            if(!s.devices.some(d=>d.id===id))throw fail(403,'Nouvel appareil : vérification par e-mail nécessaire.','NEW_DEVICE');
+            const session=random();
+            const sessions=s.sessions.filter(x=>x.device!==id&&x.expires>t);
+            sessions.push({device:id,hash:digest(session),expires:t+8*3600000});
+            await commit(s,{sessions,devices:newDevice(s,b,id,t),lastLogin:t});
+            return {success:true,session,expiresAt:t+8*3600000};
+        }
+        assert(typeof b.session==='string'&&/^[a-f0-9]{64}$/.test(b.session),401,'Session invalide.');
+        const h=digest(b.session);
+        assert(s.sessions.some(x=>x.device===id&&x.expires>t&&eq(x.hash,h))&&s.devices.some(d=>d.id===id),401,'Session expirée ou révoquée.');
+        if(action==='logout')await commit(s,{sessions:s.sessions.filter(x=>!eq(x.hash,h))});
+        return {success:true,stage:'active'};
+    }
+    return {run};
+}
+const ichefV355BPilot=ichefV355BCreate({
+    crypto:nodeCrypto,
+    collection:()=>mongoose.connection.collection('ichef_v355b_partner_pilot'),
+    loadTenant:id=>Tenant.findOne({tenantID:id},{status:1,email:1,archivedAt:1,demoExpiration:1}).lean(),
+    masterValid:ichefMasterKeyIsValid,
+    enabled:()=>process.env.ICHEF_V355B_PILOT==='true'&&mongoose.connection.readyState===1,
+    secret:()=>String(process.env.ICHEF_V355B_PILOT_SECRET||''),
+    mailCode:async(email,code)=>{
+        const mail=ichefStaffResetMailer();if(!mail)throw new Error('SMTP indisponible');
+        await mail.transporter.sendMail({from:`iCHEF OS <${mail.user}>`,to:email,subject:'iCHEF OS — Code de sécurité TESTENFC (pilote)',text:`Votre code de sécurité TESTENFC : ${code}\nValable 10 minutes, usage unique. Ne le partagez pas. Si vous n'avez rien demandé, ignorez cet e-mail.`});
+    },
+    audit:action=>ichefWriteMasterAudit({tenantID:'testenfc',action,reason:'Pilote V355B isolé'})
+});
+app.post('/api/v355b/pilot',async(req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    try{
+        if(!req.is('application/json'))return res.status(415).json({success:false,error:'JSON requis.'});
+        const origin=req.get('origin');
+        if(origin&&!['https://os.ichef.ch','https://tableau-system.onrender.com'].includes(origin))return res.status(403).json({success:false,error:'Origine non autorisée.'});
+        return res.json(await ichefV355BPilot.run(req.body));
+    }catch(e){
+        return res.status(Number.isInteger(e.status)?e.status:503).json({success:false,code:e.status?e.code:'PILOT_UNAVAILABLE',error:e.status?e.message:'Pilote momentanément indisponible.'});
+    }
+});
+// === FIN iCHEF V355B ===
 
 server.on('error', error => {
 console.error(
