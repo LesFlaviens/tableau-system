@@ -1,5 +1,8 @@
 
 
+
+
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -1004,6 +1007,19 @@ body{font-size:1rem!important;overflow-x:hidden!important}
 
 
 <section id="view-security" class="view hidden">
+<div style="margin:12px 0;padding:15px;border:1px solid #60707c;border-radius:12px">
+  <strong>V355B · Activation partenaire TESTENFC</strong>
+  <p>Tests isolés du nouveau mot de passe et des appareils. Les accès historiques ne sont pas modifiés.</p>
+  <button class="btn outline-gold" id="v355bOpen" type="button">Ouvrir le contrôle pilote</button>
+</div>
+<dialog id="v355bDialog" style="background:#15202a;color:#eee;border:1px solid #687986;border-radius:14px;width:min(600px,95vw);max-height:85vh;padding:20px;overflow:auto">
+  <h2>TESTENFC · Activation V355B</h2><p>Limite indépendante de cinq appareils de test. Aucun écran opérationnel n'est consommé.</p>
+  <div id="v355bState" role="status" style="white-space:pre-wrap"></div>
+  <div id="v355bDevices"></div>
+  <div id="v355bTemporary" hidden style="margin:12px 0;padding:12px;border:1px solid #d4af37;overflow-wrap:anywhere"><strong>Mot de passe provisoire (affiché une seule fois)</strong><p id="v355bSecret" style="font:700 19px monospace"></p><small>Valable 24 h. Transmettez-le au responsable par un canal sûr.</small></div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:15px"><button class="btn" id="v355bRefresh" type="button">Actualiser</button><button class="btn gold" id="v355bIssue" type="button">Générer un mot de passe provisoire</button><button class="btn" id="v355bClose" type="button">Fermer</button></div>
+</dialog>
+
   <div class="toolbar">
     <button class="btn gold" id="reloadSecurityBtn" type="button">🛡️ Actualiser la sécurité</button>
     <span id="securityUpdatedAt" class="muted" style="font-size:.68rem">Chargement…</span>
@@ -1816,7 +1832,7 @@ async function openOnboardingModuleV27(moduleID){
 let masterKey='',tenants=[],invoices=[],auditItems=[],supportInbox=[],demoTemplateStatus={},lastActivity=Date.now(),currentView='clients',currentClientTenant='',currentAddonTenant='',currentAccessTenant='',currentDemoToolsTenant='',currentPlanTenantV26='',securityStateV26=null;
 function deviceId(){let id=sessionStorage.getItem('ichef_master_device_id');if(!id){id=crypto.randomUUID?crypto.randomUUID():`master_${Date.now()}_${Math.random().toString(36).slice(2)}`;sessionStorage.setItem('ichef_master_device_id',id)}return id}
 function touch(){lastActivity=Date.now()} ['click','keydown','pointerdown','touchstart'].forEach(e=>addEventListener(e,touch,{passive:true}));
-function lock(){masterKey='';tenants=[];invoices=[];auditItems=[];supportInbox=[];$('masterKey').value='';$('lock').style.display='flex'}
+function lock(){window.ichefV355BClose?.();masterKey='';tenants=[];invoices=[];auditItems=[];supportInbox=[];$('masterKey').value='';$('lock').style.display='flex'}
 setInterval(()=>{if(!masterKey)return;const r=Math.max(0,SESSION_TIMEOUT-(Date.now()-lastActivity));$('timerText').textContent=`• verrouillage ${Math.floor(r/60000)}:${String(Math.floor((r%60000)/1000)).padStart(2,'0')}`;if(r<=0)lock()},1000);
 async function api(path,body={},timeoutMs=90000){if(!masterKey)throw new Error('Session verrouillée.');const c=new AbortController(),timer=setTimeout(()=>c.abort(),timeoutMs);try{const res=await fetch(SERVER_URL+path,{method:'POST',headers:{'Content-Type':'application/json','X-iCHEF-Master-Device':deviceId()},cache:'no-store',signal:c.signal,body:JSON.stringify({...body,masterKey})});const raw=await res.text();let data={};try{data=raw?JSON.parse(raw):{}}catch{data={success:res.ok,error:raw.slice(0,500)}}if(!res.ok||data.success===false)throw new Error(data.error||`HTTP ${res.status}`);return data}catch(e){if(e?.name==='AbortError')throw new Error('Délai dépassé.');throw e}finally{clearTimeout(timer)}}
 function fmtDate(v,withTime=false){if(!v)return '—';const d=new Date(v);if(Number.isNaN(d.getTime()))return String(v);return withTime?d.toLocaleString('fr-FR'):d.toLocaleDateString('fr-FR')}
@@ -2535,6 +2551,17 @@ $('auditSearch').oninput=renderAudit;
 fillPlans();
 console.log('[iCHEF] Tour de Contrôle V22 · Suivi connexions clients · Client 360°');
 })();
+// V355B : panneau de contrôle isolé, conserve la session Master existante.
+(()=>{
+const dlg=$('v355bDialog');let epoch=0,busy=false;
+const clearSecret=()=>{$('v355bSecret').textContent='';$('v355bTemporary').hidden=true;};
+function close(){epoch++;clearSecret();$('v355bDevices').replaceChildren();$('v355bState').textContent='';if(dlg.open)dlg.close();}
+window.ichefV355BClose=close;
+dlg.addEventListener('close',()=>{epoch++;clearSecret();$('v355bDevices').replaceChildren();$('v355bState').textContent='';});
+async function run(action,extra={}){if(!masterKey||busy||!dlg.open)return;touch();busy=true;const token=epoch;try{const d=await api('/api/v355b/pilot',{tenantID:'testenfc',action,...extra});if(!masterKey||token!==epoch||!dlg.open)return;if(d.success!==true)throw Error('Réponse pilote invalide.');if(action==='master_issue'){if(typeof d.temporaryPassword!=='string')throw Error('Réponse pilote invalide.');$('v355bSecret').textContent=d.temporaryPassword;$('v355bTemporary').hidden=false;$('v355bState').textContent='Invitation générée. Actualisez pour voir le statut.';$('v355bDevices').replaceChildren();}else if(action==='master_status'){if(!Array.isArray(d.devices))throw Error('Réponse pilote invalide.');const format=t=>t?new Date(t).toLocaleString('fr-FR'):'—';$('v355bState').textContent='Statut : '+({pending:'En attente',active:'Activé',not_created:'Non créé'}[d.stage]||'Inconnu')+'\nActivation : '+format(d.activatedAt)+'\nDernière connexion : '+format(d.lastLogin)+'\nAppareils : '+d.devices.length+'/5 · Sessions : '+d.sessionCount+(d.emailMatches?'':'\nAdresse e-mail modifiée : réémission nécessaire.');const nodes=d.devices.map(item=>{const row=document.createElement('div');row.style.cssText='padding:10px 0;border-bottom:1px solid #59666e';const text=document.createElement('p');text.textContent=(item.type||'inconnu')+' · '+String(item.id).slice(-8)+'\nDernière utilisation : '+format(item.lastSeen)+'\nMode installé signalé : '+format(item.installedReportedAt);text.style.whiteSpace='pre-wrap';const btn=document.createElement('button');btn.className='btn bad';btn.type='button';btn.textContent='Révoquer appareil pilote';btn.addEventListener('click',()=>{if(confirm('Révoquer cet appareil pilote ?'))run('master_revoke',{deviceId:item.id})});row.append(text,btn);return row;});$('v355bDevices').replaceChildren(...nodes);}else{$('v355bState').textContent='Appareil révoqué. Actualisez le statut.';$('v355bDevices').replaceChildren();}}catch(e){if(token===epoch&&dlg.open)$('v355bState').textContent=e.message;}finally{busy=false;}}
+$('v355bOpen').addEventListener('click',()=>{if(!masterKey)return;clearSecret();dlg.showModal();run('master_status');});$('v355bClose').addEventListener('click',close);$('v355bRefresh').addEventListener('click',()=>{clearSecret();run('master_status')});$('v355bIssue').addEventListener('click',()=>{if(confirm('Générer une nouvelle invitation ? Cela invalide uniquement les sessions et le mot de passe du pilote TESTENFC.')){clearSecret();run('master_issue')}});
+})();
+
 </script>
 </body>
 </html>
