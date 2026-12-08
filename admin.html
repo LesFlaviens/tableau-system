@@ -1,7 +1,14 @@
 
+
+
+
+
+
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
+<!-- ICHEF ADMIN V357D — transmission sécurisée Admin vers HACCP, même onglet. -->
 <!-- ICHEF ADMIN V44 — STAFF : ACCÈS À LA PAGE OFFICIELLE D’INSTALLATION (SANS TOUCHER AUX INVITATIONS) -->
 <!-- ICHEF ADMIN V42 — PIN ADMIN : 1 CLIC = 1 REQUÊTE + ERREUR 403 EXPLICITE -->
 <!-- ICHEF ADMIN V41 — PIN ADMIN : CONNEXION STABLE + TIMEOUT + ANTI DOUBLE TENTATIVE -->
@@ -107,6 +114,7 @@
         sec.permissions = [];
         sec.csrfToken = null;
         sec.operationsToken = null;
+        ichefV357DResetHaccpBridge();
         sessionStorage.removeItem("ichef_csrf_token");
         sessionStorage.removeItem("ichef_session_hint");
         localStorage.removeItem("ichef_master_pin");
@@ -431,6 +439,7 @@ async function verifyAdminPin() {
             // Le jeton Operations sert uniquement aux fonctions Activation Staff.
             // Il reste en mémoire et n'est jamais stocké dans localStorage.
             sec.operationsToken = data.operationsToken || null;
+            ichefV357DHaccpGrant = ichefV357DBuildHaccpGrant(data, sec);
 
             sec.csrfToken = data.csrfToken || null;
             sec.sessionId = data.sessionId || null;
@@ -525,6 +534,7 @@ async function verifyAdminPin() {
             sec.connectionState = 'unauthenticated';
             sec.accessToken = null;
             sec.operationsToken = null;
+            ichefV357DResetHaccpBridge();
             sec.csrfToken = null;
             sec.sessionId = null;
             sec.user = null;
@@ -580,7 +590,90 @@ async function verifyAdminPin() {
         }
     }
 
+    // V357D : garde les droits d'origine et ne transmet qu'un jeton serveur.
+    let ichefV357DHaccpGrant = null;
+    let ichefV357DHaccpOpening = false;
+    const ichefV357DHaccpTokenKeys = ['ichef_chef_access_token','ichef_access_token','ichef_auth_token','ichef_ops_token'];
+    const ichefV357DCanonical = value => String(value || '').trim().toLowerCase();
+    function ichefV357DResetHaccpBridge() {
+        ichefV357DHaccpGrant = null;
+        // Un nouveau contrôle PIN dans Admin ne doit pas reprendre une ancienne identité HACCP.
+        try { sessionStorage.removeItem('ichef_ops_token'); } catch (_) {}
+    }
+    function ichefV357DBuildHaccpGrant(data, sec) {
+        const tenant = ichefV357DCanonical(sec.tenantID);
+        const token = sec.operationsToken;
+        const device = String(sec.deviceId || '').trim();
+        if (data?.success !== true || !adminRoleAllowed(data) || !tenant ||
+            ichefV357DCanonical(data.safeTenantID) !== tenant || !device ||
+            typeof token !== 'string' || token.length < 20 || token.length > 8192 ||
+            !Array.isArray(data.allowedModules) || !data.allowedModules.includes('haccp.html') ||
+            (Array.isArray(data.blockedModules) && data.blockedModules.includes('haccp.html'))) return null;
+        const master = data.isMaster === true;
+        const staffId = master ? 'MASTER:' + tenant : String(data.staffId ?? '').trim();
+        if (!staffId || (!master && staffId.startsWith('MASTER:'))) return null;
+        return Object.freeze({tenant, token, device, master, staffId});
+    }
+    async function ichefV357DOpenHaccp(button) {
+        if (ichefV357DHaccpOpening) return;
+        const sec = window.ICHEF_SECURITY;
+        const grant = ichefV357DHaccpGrant;
+        const current = () => sec === window.ICHEF_SECURITY && sec.ready === true &&
+            grant && grant === ichefV357DHaccpGrant && sec.operationsToken === grant.token &&
+            ichefV357DCanonical(sec.tenantID) === grant.tenant &&
+            String(sec.deviceId || '').trim() === grant.device &&
+            localStorage.getItem('ichef_device_id') === grant.device;
+        if (!current()) { showToast('Accès HACCP non validé. Vérifiez la licence et reconnectez-vous dans Admin.'); return; }
+        ichefV357DHaccpOpening = true;
+        if (button) button.disabled = true;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        try {
+            // Les routes existantes contrôlent signature, expiration, tenant, appareil et rôle.
+            const headers = {Accept:'application/json', Authorization:'Bearer ' + grant.token,
+                'X-iCHEF-Tenant':grant.tenant, 'X-iCHEF-Device':grant.device};
+            const check = async path => {
+                const response = await fetch(sec.serverURL + path, {method:'GET',headers,
+                    credentials:'omit',cache:'no-store',signal:controller.signal,redirect:'error'});
+                const context = await response.json().catch(() => null);
+                if (!response.ok || context?.success !== true) {
+                    const error = new Error('HACCP : accès non confirmé (HTTP ' + response.status + ').');
+                    error.status = response.status;
+                    throw error;
+                }
+                if (String(context.self?.id || '') !== grant.staffId ||
+                    !Array.isArray(context.allowedSectors) || !context.allowedSectors.length) {
+                    throw new Error('Identité ou secteurs HACCP non confirmés.');
+                }
+                return context;
+            };
+            const context = await check('/api/chef/context');
+            if (grant.master ? context.fullDomainAccess !== true : context.manager !== true) {
+                throw new Error('Droits responsable HACCP non confirmés.');
+            }
+            // Pour un Manager non Master : contrôle sectoriel et présence déjà prévus par le serveur.
+            if (!grant.master) await check('/api/staff/haccp/context');
+            if (!current()) throw new Error('Session Admin modifiée. Reconnectez-vous.');
+            // Retire exclusivement les quatre clés de jetons reconnues par HACCP V297,
+            // pour empêcher qu'un ancien collaborateur gagne la sélection de session.
+            // Aucun stockage métier n'est effacé, aucun secret dans l'URL/localStorage.
+            for (const key of ichefV357DHaccpTokenKeys) sessionStorage.removeItem(key);
+            sessionStorage.setItem('ichef_ops_token', grant.token);
+            window.location.assign('haccp.html?tenantID=' + encodeURIComponent(grant.tenant) + '&from=admin');
+        } catch (error) {
+            if (error?.name === 'AbortError') showToast('Serveur HACCP indisponible. Réessayez.');
+            else if (error?.status === 401) showToast('Session refusée ou expirée. Reconnectez-vous dans Admin.');
+            else if (error?.status === 403) showToast('Accès HACCP refusé : vérifiez vos droits ou votre présence.');
+            else showToast('Accès HACCP non confirmé. Vérifiez la connexion et les droits.');
+        } finally {
+            clearTimeout(timer);
+            ichefV357DHaccpOpening = false;
+            if (button) button.disabled = false;
+        }
+    }
+
     function initializeAdminPinGate() {
+        ichefV357DResetHaccpBridge();
         const sec = window.ICHEF_SECURITY;
         sec.deviceId = getDeviceFingerprint();
 
@@ -3978,7 +4071,7 @@ html, body {
                 <button class="ichef-pro-item ichef-link-item" data-nav-search="anti rush cockpit service cadence"
                         onclick="window.location.href='anti-rush.html?tenantID=' + tenantID">Anti-Rush <span>↗</span></button>
                 <button class="ichef-pro-item ichef-link-item" data-nav-search="haccp hygiène controle contrôle sécurité alimentaire"
-                        onclick="window.location.href='haccp.html?tenantID=' + tenantID">Contrôle HACCP <span>↗</span></button>
+                        onclick="ichefV357DOpenHaccp(this)">Contrôle HACCP <span>↗</span></button>
                 <button class="ichef-pro-item ichef-link-item" data-nav-search="multi pass multipass"
                         onclick="window.location.href='minipass.html?tenantID=' + tenantID">Multi Pass <span>↗</span></button>
             </div>
@@ -14493,4 +14586,3 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 
 
 
-⋮⋮⋮⋮
