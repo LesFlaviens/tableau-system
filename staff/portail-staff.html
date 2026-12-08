@@ -2,6 +2,12 @@
 
 
 
+
+
+
+
+
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -5469,6 +5475,9 @@ html body #staffForgotCodePanel small,html body .staff-activation-shell small,ht
           <span class="spacer"></span>
           <span class="rh-sync-chip">Lecture seule</span>
         </div>
+        <div id="staff-nfc357" hidden style="padding:12px;border:1px solid #caa65d66;margin:8px;border-radius:12px">
+          <strong>Pointer avec mon téléphone · NFC pilote</strong><p style="font-size:12px">Approchez la puce commune du restaurant. Aucun PIN à ressaisir si votre téléphone est activé.</p>
+          <button type="button" class="req-btn" id="staff-nfc357-start">POINTER MAINTENANT</button><p role="status" id="staff-nfc357-status" style="font-size:12px;line-height:1.5"></p></div>
         <div class="card-body" id="staff-punch-history-list">
           <div class="empty">Historique des pointages en attente de synchronisation.</div>
         </div>
@@ -15680,6 +15689,31 @@ body.staff-force-mobile[data-staff-mobile-screen="accueil"] .staff-mobile-header
  // Actualisation indépendante : aucune interception des tâches, pointages ou notifications existants.
  const original=renderDashboard;renderDashboard=function(...args){const result=original.apply(this,args);void refresh();return result;};
  window.addEventListener('focus',refresh);document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refresh();});setInterval(()=>{if(!document.hidden)void refresh();},60000);new MutationObserver(()=>{if(owner&&identity()!==owner)reset();}).observe(document.body,{attributes:true,attributeFilter:['class']});setInterval(()=>{if(owner&&identity()!==owner)reset();},1000);void refresh();
+})();
+</script>
+<style>#staff-nfc357[hidden]{display:none!important}</style>
+<script id="ichef-staff-nfc357">
+(()=>{'use strict';const $=id=>document.getElementById(id);let busy=false,enabled=false,checking=false;const root=$('staff-nfc357'),button=$('staff-nfc357-start'),msg=$('staff-nfc357-status');if(!root)return;
+function identity(){return requireStaffSession()&&!document.body.classList.contains('staff-login-open')&&currentTenant().toLowerCase()==='testenfc'?JSON.stringify([currentTenant(),readProfile()?.id,authHeaders().Authorization,authHeaders()['X-iCHEF-Device']]):'';}
+function scan357(kind,onStatus){
+  if(!window.isSecureContext||!('NDEFReader' in window))return Promise.reject(Error('Lecture Web NFC indisponible sur cet appareil.'));
+  const controller=new AbortController();let reader,timer,settled=false;
+  return new Promise((resolve,reject)=>{
+    const finish=(err,value)=>{if(settled)return;settled=true;clearTimeout(timer);document.removeEventListener('visibilitychange',hidden);controller.abort();err?reject(err):resolve(value);};
+    const hidden=()=>{if(document.hidden)finish(Error('Lecture annulée : écran quitté.'));};
+    document.addEventListener('visibilitychange',hidden);
+    timer=setTimeout(()=>finish(Error('Délai de lecture expiré.')),30000);
+    try{reader=new NDEFReader();reader.onreadingerror=()=>onStatus('Puce illisible. Réessayez.');reader.onreading=e=>{try{
+      const valid=[];for(const r of e.message.records||[]){if(r.recordType!=='text'||!r.data)continue;const text=new TextDecoder(r.encoding||'utf-8',{fatal:true}).decode(r.data);const m=/^ICHEF357:(PHONE|BADGE):([a-f0-9]{48})$/.exec(text);if(m&&m[1]===kind)valid.push(m[2]);}
+      if(valid.length!==1){onStatus('Puce iCHEF pilote attendue.');return;}finish(null,valid[0]);
+    }catch(_){onStatus('Puce non reconnue.');}};
+    Promise.resolve(reader.scan({signal:controller.signal})).then(()=>{if(!settled)onStatus('Approchez la puce NFC (30 s).');}).catch(e=>finish(Error(e?.name==='NotAllowedError'?'Autorisation NFC refusée.':'Lecture NFC indisponible.')));
+    }catch(e){finish(Error('Lecteur NFC indisponible.'));}
+  });
+}
+async function refresh(){if(!identity()){root.hidden=true;msg.textContent='';return;}if(checking)return;checking=true;const who=identity();try{const r=await fetch(SERVER_URL+'/api/rh/nfc/v357/status?tenantID='+encodeURIComponent(currentTenant()),{cache:'no-store'});const d=await r.json();enabled=r.ok&&d.enabled===true;if(identity()===who){root.hidden=!enabled;if(enabled&&!('NDEFReader' in window)&&!busy)msg.textContent='Lecture Web NFC indisponible : utilisez le badge + PIN sur TIME TRUST.';}}catch(_){enabled=false;root.hidden=true;}finally{checking=false;}}
+button.onclick=async()=>{const who=identity();if(busy||!who||!enabled)return;busy=true;button.disabled=true;try{const token=await scan357('PHONE',x=>msg.textContent=x);if(identity()!==who||document.hidden)throw Error('Session fermée : lecture annulée.');msg.textContent='Validation par le serveur…';const r=await fetch(SERVER_URL+'/api/rh/nfc/v357',{method:'POST',cache:'no-store',credentials:'omit',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({tenantID:currentTenant(),op:'phone',token})});const d=await r.json().catch(()=>({}));if(identity()!==who)return;if(!r.ok||d.success!==true||!Number.isFinite(d.punch?.timestamp))throw Error(d.error||'Pointage non confirmé. Vérifiez votre historique.');msg.textContent=d.punchType+' enregistrée à '+new Date(d.punch.timestamp).toLocaleTimeString('fr-FR')+' · PILOTE';Promise.resolve(loadStaffDashboard({reason:'nfc357'})).catch(()=>{});}catch(e){if(identity()===who)msg.textContent=e.message;}finally{busy=false;button.disabled=false;}};
+window.addEventListener('focus',refresh);document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refresh();});setInterval(()=>{if(!document.hidden)void refresh();},15000);void refresh();
 })();
 </script>
 </body>
