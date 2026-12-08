@@ -3,6 +3,8 @@
 
 
 
+
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -298,8 +300,27 @@
             return window.ICHEF_PACK_META[key] || { label: key || 'FORFAIT' };
         };
 
+        // V357C — transmission de la session Operations déjà délivrée par verify-pin.
+        // Aucun jeton fabriqué côté client, aucun PIN dans l'URL, aucun droit ajouté.
+        function ichefV357CClearOpsSession() {
+            sessionStorage.removeItem('ichef_ops_token');
+        }
+        function ichefV357CStoreOpsSession(responseOK, data, tenant, commercialModules, blockedModules) {
+            ichefV357CClearOpsSession();
+            const canonical = value => String(value || '').trim().toLowerCase();
+            if (responseOK !== true || data?.success !== true || data?.isMaster !== true ||
+                !canonical(tenant) || canonical(data.safeTenantID) !== canonical(tenant) ||
+                !commercialModules.has('haccp.html') || blockedModules.includes('haccp.html') ||
+                !Array.isArray(data.allowedModules) || !data.allowedModules.includes('haccp.html')) return false;
+            const token = data.operationsToken;
+            if (typeof token !== 'string' || token.length < 20 || token.length > 8192) return false;
+            sessionStorage.setItem('ichef_ops_token', token);
+            return true;
+        }
+
         // 🔒 SÉCURITÉ : Validation de licence stricte & ADD-ONS avant affichage du DOM
         (async function enforceSecurity() {
+            ichefV357CClearOpsSession();
             const urlParams = new URLSearchParams(window.location.search);
             let urlTenantID = urlParams.get('tenantID');
 
@@ -410,6 +431,8 @@
                     return;
                 }
 
+                // HACCP attend un Bearer signé, lié à cet appareil et à ce tenant.
+                ichefV357CStoreOpsSession(res.ok, data, window.tenantID, commercialModules, blockedModules);
                 window.__ICHEF_GUIDE_AUTH = res.ok && data.success === true;
                 document.documentElement.style.opacity = "1";
             } catch (e) { 
@@ -3092,11 +3115,13 @@ body:has(.ms-detail){background:#f3f6fb!important}.ms-detail{background:transpar
                     
                     const data = await res.json();
                     if (res.ok && data.success === true) {
+                        ichefV357CClearOpsSession();
                         ichefV354StoreUpdatedPin(this.tenantID, newPin, this.masterPin);
                         this.masterPin = newPin;
                         alert("✅ PIN établissement enregistré sur le serveur. Les appareils enregistrés ont été réinitialisés. Utilisez le nouveau PIN lors des prochaines connexions.");
                         this.loadScreenStats();
                     } else if (res.status === 403 && (data.code === 'CLIENT_PIN_INVALID' || data.error === 'Ancien code PIN invalide.')) {
+                        ichefV357CClearOpsSession();
                         ichefV354ForgetRejectedPin(this.tenantID, this.masterPin);
                         alert("Le PIN de cet établissement n’est plus valide. Reconnectez-vous avec le PIN actuel.");
                         window.location.replace(`${window.ICHEF_FRONTEND_URL}/connexionpartenaire.html?reason=verify&tenantID=${encodeURIComponent(this.tenantID)}`);
@@ -3361,6 +3386,7 @@ body:has(.ms-detail){background:#f3f6fb!important}.ms-detail{background:transpar
 
             logout: function() {
                 if(confirm("Confirmer la déconnexion ? Cela libérera cet écran du système iCHEF.")) {
+                    ichefV357CClearOpsSession();
                     localStorage.removeItem('ichef_tenant_id');
                     localStorage.removeItem('ichef_master_pin');
                     localStorage.removeItem('pin');
@@ -3601,11 +3627,6 @@ $('v356-close').addEventListener('click',close);dlg.addEventListener('cancel',e=
 </script>
 </body>
 </html>
-
-
-
-
-
 
 
 
