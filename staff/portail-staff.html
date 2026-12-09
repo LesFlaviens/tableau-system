@@ -2,12 +2,6 @@
 
 
 
-
-
-
-
-
-
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -5453,7 +5447,7 @@ html body #staffForgotCodePanel small,html body .staff-activation-shell small,ht
           </div>
           <div class="rh-status-line">Contrat / cible du mois : <strong id="hours-month-target">—</strong> · Solde : <strong id="hours-balance">—</strong> · Statut RH : <strong id="hours-rh-status">—</strong> · Corrections : <strong id="hours-corrections">0</strong></div>
           <div id="punch-requests-v350" hidden style="margin:12px 0;padding:12px;border:1px solid #786847;border-radius:12px;color:#f5f3ef;font-size:12px;line-height:1.5">
-<strong>Oublis de pointage · <span id="pr350-count">—/4</span></strong><p id="pr350-status" role="status" aria-live="polite">Vérification…</p>
+<strong>Oublis de pointage · <span id="pr350-count">—/4</span></strong><p>7 jours pour déclarer un oubli, 4 demandes par mois. Au-delà, contactez la Direction.</p><p id="pr350-status" role="status" aria-live="polite">Vérification…</p>
 <div id="pr350-notices"></div><button type="button" class="primary" id="pr350-open">Déclarer un oubli</button>
 <style>#punch-requests-v350[hidden],#pr350-form[hidden]{display:none!important}</style><form id="pr350-form" hidden style="margin-top:10px;display:grid;gap:8px" autocomplete="off">
 <label>Date <input class="request-input" id="pr350-date" type="date" required></label>
@@ -6067,6 +6061,7 @@ function staffDeviceId(){
 }
 
 function clearStaffAuth(){
+  try{window.ichefV358ClearSheets?.();}catch(_){}
   try{window.ichefStaffChefResetV301?.();}catch(_){}
   try{ disconnectStaffRealtime(); }catch(_){}
   sessionStorage.removeItem(
@@ -12068,13 +12063,33 @@ function renderStaffWorkspace(){
   }
 }
 
-async function loadStaffWorkspace(force=false){
+function ichefV358WorkspaceIdentity(){return requireStaffSession()?JSON.stringify([currentTenant(),readProfile()?.id,authHeaders().Authorization||'']):'';}
+function ichefV358ClearSheets(){
+  STAFF_WORKSPACE.data.sheets=[];STAFF_WORKSPACE.loaded=false;
+  const detail=document.getElementById('staff-sheet-detail');if(detail)detail.hidden=true;
+  const body=document.getElementById('staff-sheet-detail-body');if(body)body.replaceChildren();
+  const result=document.getElementById('staff-scale-result');if(result)result.replaceChildren();
+  renderStaffWorkspaceSheets();renderStaffSheetScalerOptions();
+}
+window.ichefV358ClearSheets=ichefV358ClearSheets;
+async function loadStaffWorkspace(force=false,onlySheets=false){
   if(!requireStaffSession() || STAFF_WORKSPACE.loading)return;
   const now=Date.now();
   if(!force && STAFF_WORKSPACE.loaded && now-STAFF_WORKSPACE.lastLoad<30000)return;
   STAFF_WORKSPACE.loading=true;
+  const owner=ichefV358WorkspaceIdentity();
   try{
     const data=await staffWorkspaceApi(`/api/staff/workspace?tenantID=${encodeURIComponent(currentTenant())}`);
+    if(!owner||owner!==ichefV358WorkspaceIdentity())return;
+    if(onlySheets){
+      const next=Array.isArray(data.sheets)?data.sheets:[];
+      if(JSON.stringify(STAFF_WORKSPACE.data.sheets)!==JSON.stringify(next)){
+        ichefV358ClearSheets();STAFF_WORKSPACE.data.sheets=next;
+        renderStaffWorkspaceSheets();renderStaffSheetScalerOptions();
+      }
+      return;
+    }
+    if(String(currentTenant()).toLowerCase()==='testenfc'&&JSON.stringify(STAFF_WORKSPACE.data.sheets)!==JSON.stringify(data.sheets||[]))ichefV358ClearSheets();
     STAFF_WORKSPACE.data={
       kind:data.kind||'GENERAL',
       roleLabel:data.roleLabel||'',
@@ -12086,6 +12101,7 @@ async function loadStaffWorkspace(force=false){
     STAFF_WORKSPACE.lastLoad=Date.now();
     renderStaffWorkspace();
   }catch(error){
+    if(owner&&owner===ichefV358WorkspaceIdentity()&&String(currentTenant()).toLowerCase()==='testenfc')ichefV358ClearSheets();
     const sheets=document.getElementById('staff-workspace-sheets');
     if(sheets && !STAFF_WORKSPACE.loaded) sheets.innerHTML=`<div class="empty">${escapeHtml(error.message||'Espace métier indisponible.')}</div>`;
   }finally{
@@ -12319,6 +12335,9 @@ function initStaffWorkspace(){
 }
 
 document.addEventListener('DOMContentLoaded',()=>setTimeout(initStaffWorkspace,70));
+// V358A : revalidation périodique des fiches en session active (pilote uniquement).
+setInterval(()=>{if(!document.hidden&&requireStaffSession()&&String(currentTenant()).toLowerCase()==='testenfc')void loadStaffWorkspace(true,true);},30000);
+
 </script>
 
 
@@ -15669,20 +15688,20 @@ body.staff-force-mobile[data-staff-mobile-screen="accueil"] .staff-mobile-header
 <script id="ichef-staff-punch-requests-v350">
 (()=>{'use strict';
  const $=id=>document.getElementById(id),root=$('punch-requests-v350'),form=$('pr350-form');if(!root||!form)return;
- let busy=false,loading=false,used=null,today='',requestId='',owner='',revision=0;
+ let busy=false,loading=false,used=null,today='',earliest='',requestId='',owner='',revision=0;
  function identity(){return requireStaffSession()&&!document.body.classList.contains('staff-login-open')?JSON.stringify([currentTenant(),readProfile()?.id,authHeaders().Authorization||'']):'';}
- function reset(){root.hidden=true;form.hidden=true;used=null;today='';requestId='';owner='';revision++;$('pr350-notices').replaceChildren();$('pr350-history').replaceChildren();form.reset();$('pr350-count').textContent='—/4';}
+ function reset(){root.hidden=true;form.hidden=true;used=null;today='';earliest='';requestId='';owner='';revision++;$('pr350-notices').replaceChildren();$('pr350-history').replaceChildren();form.reset();$('pr350-count').textContent='—/4';}
  function text(parent,s){const e=document.createElement('p');e.textContent=s;parent.append(e);return e;}
  function status(s){$('pr350-status').textContent=s;}
  async function api(method,body){const r=await fetch(SERVER_URL+'/api/staff/punch-requests/v350',{method,headers:{...authHeaders(),'Content-Type':'application/json'},cache:'no-store',credentials:'omit',...(body?{body:JSON.stringify(body)}:{})});const d=await r.json().catch(()=>({}));if(!r.ok||d.success!==true)throw Error(d.error||'Serveur indisponible.');return d;}
- function open(date,kind){if(used===null||used>=4||!identity()||busy)return;form.hidden=false;requestId=crypto.randomUUID();form.reset();$('pr350-date').max=today;$('pr350-date').value=date||today;if(kind)$('pr350-kind').value=kind;}
+ function open(date,kind){if(used===null||used>=4||!identity()||busy||!earliest)return;form.hidden=false;requestId=crypto.randomUUID();form.reset();$('pr350-date').min=earliest;$('pr350-date').max=today;$('pr350-date').value=date||today;if(kind)$('pr350-kind').value=kind;}
  async function refresh(){const who=identity();if(!who){if(owner)reset();return;}if(owner!==who){reset();owner=who;}if(loading||busy)return;loading=true;const epoch=revision;root.hidden=false;
-  try{const d=await api('GET');if(identity()!==who||epoch!==revision)return;used=Number(d.used);today=d.today;$('pr350-count').textContent=`${used}/4`;$('pr350-open').disabled=used>=4;status(used>=4?'Quota atteint. Contactez RH pour toute autre régularisation.':'Vérifiez les éventuels oublis et indiquez votre heure réelle.');
-   const notices=$('pr350-notices');notices.replaceChildren();for(const n of d.candidates||[]){const e=text(notices,`${n.date} · ${n.label}`);if(used<4){const b=document.createElement('button');b.type='button';b.textContent='Vérifier / déclarer';b.className='link';b.onclick=()=>open(n.date,n.kind);e.append(' ',b);}}
+  try{const d=await api('GET');if(identity()!==who||epoch!==revision)return;used=Number(d.used);today=d.today;const date=new Date(today+'T12:00:00Z');date.setUTCDate(date.getUTCDate()-7);earliest=d.earliestDate||date.toISOString().slice(0,10);$('pr350-date').min=earliest;$('pr350-date').max=today;$('pr350-count').textContent=`${used}/4`;$('pr350-open').disabled=used>=4;status(used>=4?'Quota atteint. Contactez RH pour toute autre régularisation.':'Vérifiez les éventuels oublis et indiquez votre heure réelle.');
+   const notices=$('pr350-notices');notices.replaceChildren();for(const n of (d.candidates||[]).filter(n=>n.date>=earliest&&n.date<=today)){const e=text(notices,`${n.date} · ${n.label}`);if(used<4){const b=document.createElement('button');b.type='button';b.textContent='Vérifier / déclarer';b.className='link';b.onclick=()=>open(n.date,n.kind);e.append(' ',b);}}
    const history=$('pr350-history');history.replaceChildren();for(const r of d.requests||[]){text(history,`${r.date} · ${r.kind.replaceAll('_',' ')} ${r.time} · ${r.status==='pending'?'En attente RH':r.status==='accepted'?'Acceptée pour régularisation RH':'Refusée'}${r.decisionReason?' — '+r.decisionReason:''}`);}
   }catch(e){if(identity()===who&&epoch===revision){used=null;$('pr350-open').disabled=true;status(e.message);}}finally{loading=false;}}
  $('pr350-open').onclick=()=>open();$('pr350-cancel').onclick=()=>{if(!busy){form.hidden=true;requestId='';}};
- form.addEventListener('submit',async e=>{e.preventDefault();const who=identity();if(busy||!who||who!==owner||!requestId||used===null||used>=4)return;busy=true;$('pr350-send').disabled=true;status('Envoi en cours…');
+ form.addEventListener('submit',async e=>{e.preventDefault();const who=identity();if(busy||!who||who!==owner||!requestId||used===null||used>=4)return;if(!earliest||$('pr350-date').value<earliest||$('pr350-date').value>today){status('Délai de 7 jours dépassé ou date future. Contactez la Direction.');return;}busy=true;$('pr350-send').disabled=true;status('Envoi en cours…');
   try{await api('POST',{tenantID:currentTenant(),requestId,date:$('pr350-date').value,kind:$('pr350-kind').value,time:$('pr350-time').value,reason:$('pr350-reason').value.trim()});if(identity()===who){form.hidden=true;requestId='';status('Demande enregistrée.');}}
   catch(err){if(identity()===who)status(err.message);}
   finally{busy=false;$('pr350-send').disabled=false;if(identity()===who&&!form.hidden){/* conserver la saisie et le même identifiant après erreur */}else void refresh();}});
