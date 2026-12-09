@@ -8,7 +8,6 @@
 
 
 
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -409,11 +408,13 @@ function ichefStaffPinTestNoSendLimitV306(tenantID){
     return false;
 }
 
+// V358B : une même route Express conserve le même quota quelle que soit sa casse
+// ou la présence d'un slash final. Les URL métier ne sont pas modifiées.
+function ichefSecurityCanonicalPathV358B(value){
+    return String(value || '').trim().toLowerCase().replace(/\/+$/, '') || '/';
+}
 function ichefSecurityRateLimitForPath(pathname,req){
-    const p =
-        String(pathname || '')
-            .trim()
-            .toLowerCase();
+    const p = ichefSecurityCanonicalPathV358B(pathname);
 
     if(p === '/api/rh/nfc/v357') return {limit:25,windowMs:60_000,blockMs:5*60_000};
     if(p === '/api/rh/punch' && req?.body?.timeTrust === true){
@@ -439,6 +440,7 @@ function ichefSecurityRateLimitForPath(pathname,req){
     if(p === '/api/ichef/control/v320/events'){
         return {limit:120,windowMs:60_000,blockMs:5*60_000};
     }
+    if(p==='/api/ops/brigade/v358') return {limit:30,windowMs:60_000,blockMs:60_000};
     if(p.startsWith('/api/staff/punch-requests/v350')||p.startsWith('/api/rh/punch-requests/v350')) return {limit:60,windowMs:60_000,blockMs:60_000};
     if(p === '/api/rh/time-control/v329') return {limit:30,windowMs:60_000,blockMs:5*60_000};
     if(p === '/api/rh/planning/session'){
@@ -556,7 +558,7 @@ function ichefSecurityBucketCheck(req){
             ichefSecurityClientIp(req)
         ),
         ichefSecurityTenant(req),
-        String(req.path || '')
+        ichefSecurityCanonicalPathV358B(req.path)
     ].join('|');
 
     const now = Date.now();
@@ -564,34 +566,20 @@ function ichefSecurityBucketCheck(req){
     let bucket =
         ichefSecurityBuckets.get(key);
 
-    if(
-        !bucket ||
-        now - Number(bucket.startedAt || 0) >=
-            policy.windowMs
-    ){
-        bucket = {
-            startedAt:now,
-            count:0,
-            blockedUntil:0
-        };
-    }
-
-    if(
-        bucket.blockedUntil &&
-        bucket.blockedUntil > now
-    ){
-        ichefSecurityBuckets.set(
-            key,
-            bucket
-        );
-
+    // V358B : ne jamais réinitialiser une interdiction encore active
+    // lorsque la fenêtre de comptage d'une minute se termine.
+    if(bucket && Number(bucket.blockedUntil || 0) > now){
         return {
             ok:false,
-            retryAfterMs:
-                bucket.blockedUntil - now,
+            retryAfterMs:bucket.blockedUntil - now,
             count:bucket.count,
             policy
         };
+    }
+
+    if(!bucket || Number(bucket.blockedUntil || 0) > 0 ||
+       now - Number(bucket.startedAt || 0) >= policy.windowMs){
+        bucket = {startedAt:now,count:0,blockedUntil:0};
     }
 
     bucket.count += 1;
@@ -623,9 +611,8 @@ function ichefSecurityBucketCheck(req){
     if(ichefSecurityBuckets.size > 6000){
         for(const [bucketKey,value] of ichefSecurityBuckets){
             if(
-                now -
-                Number(value?.startedAt || 0) >
-                15 * 60_000
+                Number(value?.blockedUntil || 0) <= now &&
+                now - Number(value?.startedAt || 0) > 15 * 60_000
             ){
                 ichefSecurityBuckets.delete(
                     bucketKey
@@ -664,7 +651,24 @@ const ICHEF_SOURCE_PROBE_PATTERNS = [
     '/phpmyadmin'
 ];
 
+// V358B : fichiers privés du dépôt, protégés avant express.static.
+// Ne contrôle que le chemin URL (pas les paramètres métier).
+function ichefPrivateRepoFileV358B(req){
+    const value = String(req?.path || req?.originalUrl || req?.url || '').split('?')[0];
+    let decoded;
+    try { decoded = decodeURIComponent(value).toLowerCase(); }
+    catch (_) { return 'MALFORMED_PATH'; }
+    const segments = decoded.replace(/\\/g, '/').split('/').filter(Boolean);
+    for(const segment of segments){
+        if(segment === 'database.json' || segment === 'test-password.js') return 'PRIVATE_REPO_FILE';
+        if(/^server(?:[ ._-].*)?\.js(?:\..*)?$/.test(segment) || segment === 'server.js') return 'SERVER_SOURCE';
+        if(/\.(?:p12|pfx|jks|keystore|key|pem)$/.test(segment)) return 'PRIVATE_KEY_FILE';
+    }
+    return '';
+}
 function ichefSecuritySourceProbe(req){
+    const privateFile = ichefPrivateRepoFileV358B(req);
+    if(privateFile) return privateFile;
     let raw =
         String(
             req?.originalUrl ||
@@ -8358,6 +8362,16 @@ const isScreenQuotaExemptTerminal =
 portalTerminalKey === 'ADMIN' ||
 portalTerminalKey === 'RH';
 
+// V358A — pilote TESTENFC uniquement. Un PIN collaborateur ordinaire
+// ne peut pas ouvrir RH ni le module Chef complet pendant le pilote.
+if(ichefBrigadeEnabledV358(safeID)){
+    if(portalTerminalKey==='RH' && (ichefMobileUserAgentV358(req) || (!isMaster&&!isRhManagerLogin)))
+        return res.status(403).json({success:false,code:'RH_DESKTOP_MANAGER_REQUIRED',error:'RH est réservé à la Direction et aux responsables autorisés sur ordinateur.'});
+    if(portalTerminalKey==='CHEF' && !isMaster && !ichefBrigadeHeadV358(staffMember) && !ichefTerminalStaffIsManager(staffMember||{}))
+        return res.status(403).json({success:false,code:'CHEF_MANAGER_REQUIRED',error:'Utilisez vos fiches attribuées dans le Portail STAFF.'});
+}
+
+
 /*
  * V63/V109/V182/V183 — RÈGLE D'ACCÈS HORS TRAVAIL
  *
@@ -8478,6 +8492,7 @@ tenantID:
 tenant.tenantID,
 scope:
 'STAFF',
+terminalV358:portalTerminalKey,
 staffId:
 String(resolvedStaff.id),
 role:
@@ -8502,6 +8517,7 @@ isMaster
 {
 tenantID:tenant.tenantID,
 scope:'OPS_MASTER',
+terminalV358:portalTerminalKey,
 staffId:`MASTER:${tenant.tenantID}`,
 role:'MASTER',
 name:'Direction',
@@ -31004,7 +31020,17 @@ app.get('/api/staff/workspace', async (req,res) => {
         const rhStaff = ichefStaffRhFindDirectoryMember(activeOrders,staff);
         const kind = ichefStaffWorkspaceKind(staff,rhStaff);
         const roleLabel = ichefStaffWorkspaceRoleLabel(kind,staff,rhStaff);
-        const sheets = ichefStaffWorkspaceCollectSheets(activeOrders,staff,rhStaff);
+        let sheets = ichefStaffWorkspaceCollectSheets(activeOrders,staff,rhStaff);
+        if(ichefBrigadeEnabledV358(auth.tenantID)){
+            const sid=String(auth.claims.staffId);
+            const live=ichefStaffPortalArray(activeOrders.STAFF_ACCESS).find(x=>x?.active!==false&&String(x?.id||'')===sid);
+            const scope=live?ichefBrigadeKitchenV358(live):'';
+            const grant=scope?await ichefBrigadeGrantV358(auth.tenantID,sid):null;
+            const allowed=scope&&ichefModuleIsEnabled(auth.tenant,'chef.html')&&ichefBrigadeGrantActiveV358(grant,scope);
+            // Pas de recours au profil de secours DIRECTORY_MASTER pour une délégation.
+            // Dans Mon métier cuisine, toutes les fiches sont soumises à l'autorisation.
+            sheets=ichefBrigadeFilterSheetsV358(sheets,scope,allowed,kind);
+        }
         const trainingBase = ichefStaffWorkspaceCollectTraining(activeOrders,staff,rhStaff);
 
         const workspace = await StaffWorkspace.findOne({
@@ -31163,7 +31189,7 @@ app.post('/api/staff/chef/session',async(req,res)=>{
         const auth=await ichefLoadActiveStaffSession(req);
         if(!auth.ok) return res.status(401).json({success:false,
             code:'STAFF_SESSION_REQUIRED',error:'Session Collaborateur expirée ou appareil révoqué.'});
-        if(!ichefStaffChefAccessV301(auth.staff))return res.status(403).json({
+        if(!ichefStaffChefAccessV301(auth.staff)||(ichefBrigadeEnabledV358(auth.tenantID)&&!ichefBrigadeHeadV358(auth.staff)&&!ichefTerminalStaffIsManager(auth.staff)))return res.status(403).json({
             success:false,code:'CHEF_ACCESS_DENIED',error:'Accès Chef non autorisé dans RH.'});
         // Cohérence avec /api/verify-pin CHEF : hors service, les collaborateurs
         // ne peuvent pas ouvrir un module opérationnel (seul le Portail Staff).
@@ -31210,7 +31236,7 @@ app.get('/api/staff/chef/access',async(req,res)=>{
                 error:'Session Staff invalide ou compte désactivé.'});
         }
         // Aucun PIN, adresse e-mail ou jeton dans le résultat / les logs.
-        const allowed=ichefStaffChefAccessV301(auth.staff) && auth.staff?.onDuty===true;
+        const allowed=ichefStaffChefAccessV301(auth.staff) && auth.staff?.onDuty===true && (!ichefBrigadeEnabledV358(auth.tenantID)||ichefBrigadeHeadV358(auth.staff)||ichefTerminalStaffIsManager(auth.staff));
         return res.json({success:true,allowed,
             // Chemin relatif fixe. Jamais d'URL passée par le client.
             route:allowed?'/chef.html':null});
@@ -37535,6 +37561,7 @@ function ichefRequireRhPlanningSession(req) {
 async function ichefLoadRhPlanningManagerSession(req) {
     const auth = ichefRequireRhPlanningSession(req);
     if (!auth.ok) return auth;
+    if(ichefBrigadeEnabledV358(auth.tenantID)&&ichefMobileUserAgentV358(req))return {ok:false,tenantID:auth.tenantID,error:'RH : ordinateur requis.'};
     const tenant = await Tenant.findOne({tenantID:auth.tenantID},{tenantID:1,status:1,archivedAt:1}).lean();
     if (!tenant || tenant.archivedAt || String(tenant.status||'').toUpperCase() !== 'ACTIF') {
         return {ok:false,tenantID:auth.tenantID,error:'Accès établissement suspendu.'};
@@ -37700,6 +37727,11 @@ app.get('/api/rh/time-control/v329', async (req,res)=>{
 // V350A — demandes d'oubli de pointage : registre indépendant, quota atomique.
 // Aucune modification du pointage brut ni des feuilles RH ; décision humaine.
 const ICHEF_FORGOT_LIMIT_V350=4;
+// V358A — J-7 inclus, jours calendaires Europe/Paris ; quota existant inchangé.
+function ichefForgotEarliestV358(today){
+    const d=new Date(today+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-7);return d.toISOString().slice(0,10);
+}
+function ichefForgotDateAllowedV358(date,today){return ichefForgotValidDateV350(date)&&date<=today&&date>=ichefForgotEarliestV358(today);}
 const ichefForgotCollectionV350=()=>mongoose.connection.collection('ichefstaffpunchrequests');
 function ichefForgotCalendarV350(now=new Date()){
     const parts=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Paris',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now).filter(x=>x.type!=='literal').map(x=>[x.type,x.value]));
@@ -37713,7 +37745,7 @@ function ichefForgotCandidatesV350(auth,today){
       // Exact technical IDs only; do not identify someone by PIN or name.
       real=o.RH_TIMESHEET_REAL?.data?.months||{},plan=o.TIMESHEETS_MASTER?.data||{},pub=o.PLANNING_PUBLICATIONS_MASTER?.data||{};
     const result=[];
-    for(let i=2;i<=30;i++){
+    for(let i=2;i<=7;i++){
         const d=new Date(today+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-i);
         const date=d.toISOString().slice(0,10),mm=date.slice(0,7),dy=String(Number(date.slice(8)));
         const a=real[mm]?.staff?.[id]?.days?.[dy];
@@ -37739,7 +37771,7 @@ app.get('/api/staff/punch-requests/v350',async(req,res)=>{
             const signature=nodeCrypto.createHash('sha256').update(JSON.stringify(candidates.map(x=>[x.date,x.kind]))).digest('hex').slice(0,32);
             ichefNotifBackgroundV308({tenantID:a.tenantID,staffIds:[sid],eventId:'punch-check-v350-'+signature,category:'POINTAGE',title:'Pointages à vérifier',body:'Consultez Mes heures pour vérifier les éventuels oublis. Si votre quota est atteint, contactez RH.'});
         }
-        return res.json({success:true,month:c.month,today:c.today,limit:ICHEF_FORGOT_LIMIT_V350,used:(row?.requests||[]).length,requests,candidates});
+        return res.json({success:true,month:c.month,today:c.today,earliestDate:ichefForgotEarliestV358(c.today),maxAgeDays:7,limit:ICHEF_FORGOT_LIMIT_V350,used:(row?.requests||[]).length,requests,candidates});
     }catch(e){console.error('[STAFF PUNCH REQUEST V350 READ]',e.name);return res.status(500).json({success:false,error:'Demandes de pointage indisponibles.'});}
 });
 app.post('/api/staff/punch-requests/v350',async(req,res)=>{
@@ -37747,11 +37779,12 @@ app.post('/api/staff/punch-requests/v350',async(req,res)=>{
     try{
         const a=await ichefLoadActiveStaffSession(req);if(!a.ok)return res.status(401).json({success:false,error:a.error});
         const c=ichefForgotCalendarV350(),sid=String(a.staff.id),b=req.body||{},date=String(b.date||''),kind=String(b.kind||''),time=String(b.time||''),reason=String(b.reason||'').trim(),id=String(b.requestId||'');
-        if(!ichefForgotValidDateV350(date)||date>c.today||Date.parse(c.today+'T12:00:00Z')-Date.parse(date+'T12:00:00Z')>60*86400000||!['ENTREE','SORTIE','DEBUT_PAUSE','FIN_PAUSE'].includes(kind)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)||reason.length<3||reason.length>500||!/^[a-f0-9-]{36}$/i.test(id))return res.status(400).json({success:false,error:'Date, type, heure ou motif incorrect. Pour les dates anciennes, contactez RH.'});
+        if(!ichefForgotValidDateV350(date)||date>c.today||!['ENTREE','SORTIE','DEBUT_PAUSE','FIN_PAUSE'].includes(kind)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)||reason.length<3||reason.length>500||!/^[a-f0-9-]{36}$/i.test(id))return res.status(400).json({success:false,error:'Date, type, heure ou motif incorrect. Pour les dates anciennes, contactez RH.'});
         const col=ichefForgotCollectionV350(),key=ichefForgotKeyV350(a.tenantID,sid,c.month),scope={_id:key,tenantID:a.tenantID,staffId:sid};
         // Retry idempotent, y compris si la réponse précédente a été perdue.
         const prior=await col.findOne({tenantID:a.tenantID,staffId:sid,'requests.id':id});
         if(prior){const r=prior.requests.find(x=>x.id===id);if(r.date!==date||r.kind!==kind||r.time!==time||r.reason!==reason)return res.status(409).json({success:false,error:'Identifiant de demande déjà utilisé.'});return res.json({success:true,request:r,duplicate:true});}
+        if(!ichefForgotDateAllowedV358(date,c.today))return res.status(403).json({success:false,code:'PUNCH_REQUEST_TOO_OLD',error:'Délai de 7 jours dépassé. La Direction doit régulariser votre pointage.'});
         try{await col.updateOne(scope,{$setOnInsert:{month:c.month,requests:[],createdAt:new Date()}},{upsert:true});}catch(e){if(e.code!==11000)throw e;}
         const request={id,date,kind,time,reason,status:'pending',createdAt:new Date().toISOString(),staffName:String(a.staff.name||'Collaborateur').slice(0,140)};
         const result=await col.updateOne({...scope,'requests.id':{$ne:id},[`requests.${ICHEF_FORGOT_LIMIT_V350-1}`]:{$exists:false}},{$push:{requests:request}});
@@ -37988,6 +38021,7 @@ app.post('/api/rh/planning/session', async (req,res) => {
         const tenantID = cleanString(req.body?.tenantID || req.headers?.['x-ichef-tenant']);
         const pin = String(req.body?.pin || '').trim();
         const deviceId = String(req.body?.deviceId || req.headers?.['x-ichef-device'] || '').trim().slice(0,180);
+        if(ichefBrigadeEnabledV358(tenantID)&&ichefMobileUserAgentV358(req))return res.status(403).json({success:false,error:'RH : ordinateur requis.'});
         if(!/^[A-Za-z0-9_-]{12,180}$/.test(deviceId))
             return res.status(400).json({success:false,error:'Identifiant appareil obligatoire et invalide.'});
         if (!tenantID || !/^\d{4,12}$/.test(pin)) return res.status(400).json({success:false,error:'Identification Direction / RH invalide.'});
@@ -40917,6 +40951,90 @@ console.error(
 error
 );
 });
+
+// === iCHEF V358A — délégation des fiches de brigade, pilote isolé ===
+function ichefBrigadeEnabledV358(t){return process.env.ICHEF_V358_BRIGADE_PILOT==='true'&&cleanString(t)==='testenfc';}
+function ichefMobileUserAgentV358(req){return /Android|iPhone|iPad|iPod|Windows Phone|Mobile/i.test(String(req?.headers?.['user-agent']||''))||String(req?.headers?.['sec-ch-ua-mobile']||'')==='?1';}
+function ichefBrigadeNormalizeV358(v){return String(v||'').trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().replace(/[^A-Z0-9]+/g,'_').replace(/^_+|_+$/g,'');}
+function ichefBrigadeRoleV358(staff={}){return [staff?.role,staff?.position,staff?.poste,staff?.fonction,staff?.jobTitle,staff?.title].map(ichefBrigadeNormalizeV358).filter(Boolean);}
+function ichefBrigadeHeadV358(staff={}){
+ const roles=ichefBrigadeRoleV358(staff);
+ const depts=[staff?.dept,staff?.department,staff?.service].map(ichefBrigadeNormalizeV358);
+ if(staff?.active===false||depts.some(r=>['SALLE','BAR','SERVICE'].includes(r))||roles.some(r=>['CHEF_DE_RANG','CHEF_DE_BAR','CHEF_BAR'].includes(r)))return '';
+ if(roles.some(r=>['CHEF_PATISSIER','CHEFFE_PATISSIERE','CHEF_PATISSERIE','CHEF_DE_PATISSERIE','RESPONSABLE_PATISSERIE'].includes(r)))return 'PATISSERIE';
+ if(roles.some(r=>['CHEF','CHEF_DE_CUISINE','CHEFFE_DE_CUISINE','CHEF_CUISINE','CHEF_EXECUTIF','CHEF_EXECUTIVE','RESPONSABLE_CUISINE'].includes(r)))return 'CUISINE';
+ return '';
+}
+function ichefBrigadeKitchenV358(staff={}){
+ if(staff?.active===false)return '';
+ const dept=[staff?.dept,staff?.department,staff?.service,staff?.team].map(ichefBrigadeNormalizeV358).filter(Boolean);
+ const roles=ichefBrigadeRoleV358(staff);
+ if([...dept,...roles].some(r=>/^(BAR|SALLE|SERVICE|CHEF_DE_RANG|CHEF_DE_BAR|CHEF_BAR|SERVEUR|SERVEUSE|BARMAN|BARMAID)$/.test(r)))return '';
+ if(dept.some(r=>['PATISSERIE','PASTRY','LABORATOIRE_PATISSERIE'].includes(r))||roles.some(r=>/PATISS/.test(r)))return 'PATISSERIE';
+ if(dept.some(r=>['CUISINE','KITCHEN','PRODUCTION_CUISINE'].includes(r))||roles.some(r=>['CUISINIER','CUISINIERE','COMMIS_DE_CUISINE','COMMIS_CUISINE','SOUS_CHEF','SECOND_DE_CUISINE','CHEF_DE_PARTIE','PLONGEUR','CHEF_DE_CUISINE','CHEFFE_DE_CUISINE','CHEF_CUISINE','CHEF_EXECUTIF','CHEF_EXECUTIVE','RESPONSABLE_CUISINE'].includes(r)))return 'CUISINE';
+ return ichefBrigadeHeadV358(staff);
+}
+function ichefBrigadeGrantActiveV358(g,sector,now=Date.now()){
+ return Boolean(g&&g.enabled===true&&g.sector===sector&&(g.expiresAt===null||Number.isFinite(+new Date(g.expiresAt))&&+new Date(g.expiresAt)>now));
+}
+function ichefBrigadeFilterSheetsV358(sheets,sector,allowed,kind){
+ if(sector||['CUISINE','PATISSERIE'].includes(kind))return allowed?sheets.filter(r=>r.kind===sector||r.kind==='INFER'||r.kind==='ALL'):[];
+ return sheets.filter(r=>!['CUISINE','PATISSERIE'].includes(r.kind));
+}
+const ichefBrigadeCollectionV358=()=>mongoose.connection.collection('ichef_brigade_grants_v358');
+function ichefBrigadeKeyV358(tenant,staffId){return nodeCrypto.createHash('sha256').update(JSON.stringify([tenant,staffId])).digest('hex');}
+function ichefBrigadeGrantV358(tenant,staffId){return ichefBrigadeCollectionV358().findOne({_id:ichefBrigadeKeyV358(tenant,staffId),tenantID:tenant,staffId});}
+function ichefBrigadePublicV358(g,sector){return {enabled:ichefBrigadeGrantActiveV358(g,sector),expiresAt:g?.expiresAt||null};}
+function ichefBrigadeManagerV358(auth){
+ // Nouveau jeton signé issu de la connexion CHEF. Un STAFF simple ne peut pas déléguer.
+ if(!auth?.ok||auth.tenantID!=='testenfc'||auth.claims?.terminalV358!=='CHEF'||!auth.claims?.deviceId)return '';
+ if(auth.claims.scope==='OPS_MASTER'&&auth.claims.role==='MASTER')return 'ALL';
+ const live=ichefStaffPortalArray(auth.state?.activeOrders?.STAFF_ACCESS).find(x=>x?.active!==false&&String(x?.id||'')===String(auth.claims.staffId));
+ return live?ichefBrigadeHeadV358(live):'';
+}
+async function ichefBrigadeAuthV358(req,res){
+ res.setHeader('Cache-Control','no-store, private');
+ const inputs=[req.query?.tenantID,req.body?.tenantID,req.headers?.['x-ichef-tenant']].filter(v=>v!==undefined);
+ if(!inputs.length||inputs.some(v=>typeof v!=='string'||cleanString(v)!=='testenfc')||!ichefBrigadeEnabledV358('testenfc')){res.status(404).json({success:false,error:'Pilote brigade indisponible.'});return null;}
+ const auth=await ichefOpsLoadAuthorizedSession(req);
+ if(!auth.ok){res.status(401).json({success:false,error:'Reconnectez-vous au module CHEF.'});return null;}
+ const sector=ichefBrigadeManagerV358(auth);
+ if(!sector||ichefMobileUserAgentV358(req)){res.status(403).json({success:false,error:'Réservé au Chef responsable ou à la Direction depuis CHEF sur ordinateur.'});return null;}
+ const tenant=await Tenant.findOne({tenantID:auth.tenantID},{tenantID:1,status:1,archivedAt:1,demoExpiration:1,moduleAccess:1}).lean();
+ if(!ichefStaffTenantEligibleV326(tenant)||!ichefModuleIsEnabled(tenant,'chef.html')){res.status(403).json({success:false,error:'Licence CHEF / STAFF indisponible.'});return null;}
+ return {...auth,sector};
+}
+function ichefBrigadeMembersV358(auth){
+ const rows=ichefStaffPortalArray(auth.state?.activeOrders?.STAFF_ACCESS);
+ return rows.filter(x=>x?.active!==false&&typeof x?.id!=='object'&&String(x?.id||'')&&ichefBrigadeKitchenV358(x)&&(auth.sector==='ALL'||ichefBrigadeKitchenV358(x)===auth.sector));
+}
+app.get('/api/ops/brigade/v358',async(req,res)=>{
+ try{
+  const a=await ichefBrigadeAuthV358(req,res);if(!a)return;
+  const members=ichefBrigadeMembersV358(a).slice(0,500);
+  const ids=members.map(x=>String(x.id));
+  const grants=await ichefBrigadeCollectionV358().find({tenantID:a.tenantID,staffId:{$in:ids}}).toArray();
+  const map=new Map(grants.map(g=>[g.staffId,g]));
+  return res.json({success:true,sector:a.sector,members:members.map(x=>({id:String(x.id),name:String(x.name||'Collaborateur').slice(0,140),sector:ichefBrigadeKitchenV358(x),...ichefBrigadePublicV358(map.get(String(x.id)),ichefBrigadeKitchenV358(x))}))});
+ }catch(e){return res.status(503).json({success:false,error:'Autorisations brigade indisponibles.'});}
+});
+app.post('/api/ops/brigade/v358',async(req,res)=>{
+ try{
+  const a=await ichefBrigadeAuthV358(req,res);if(!a)return;
+  const b=req.body||{};const sid=b.staffId;
+  if(!req.is('application/json')||typeof sid!=='string'||!sid||sid.length>160||typeof b.enabled!=='boolean'||![null,1,7,30].includes(b.days))return res.status(400).json({success:false,error:'Collaborateur, autorisation ou durée invalide.'});
+  const member=ichefBrigadeMembersV358(a).find(x=>String(x.id)===sid);
+  if(!member)return res.status(403).json({success:false,error:'Collaborateur hors de votre brigade.'});
+  const sector=ichefBrigadeKitchenV358(member),now=new Date(),expiresAt=b.enabled&&b.days!==null?new Date(+now+b.days*86400000):null;
+  const actorId=String(a.claims.staffId||'');
+  const grant={tenantID:a.tenantID,staffId:sid,sector,enabled:b.enabled,expiresAt,updatedAt:now,updatedBy:actorId};
+  await ichefBrigadeCollectionV358().updateOne({_id:ichefBrigadeKeyV358(a.tenantID,sid),tenantID:a.tenantID,staffId:sid},{$set:grant},{upsert:true});
+  void ichefWriteSecurityEvent({req,tenantID:a.tenantID,type:'BRIGADE_GRANT_V358',detail:b.enabled?'Fiches brigade autorisées.':'Fiches brigade retirées.'});
+  return res.json({success:true,...ichefBrigadePublicV358(grant,sector)});
+ }catch(e){return res.status(503).json({success:false,error:'Modification non confirmée. Actualisez les autorisations.'});}
+});
+// === FIN iCHEF V358A ===
+
 server.listen(
 PORT,
 () => {
@@ -40945,7 +41063,6 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
-
 
 
 
