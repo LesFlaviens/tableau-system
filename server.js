@@ -6,8 +6,6 @@
 
 
 
-
-
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -661,6 +659,12 @@ function ichefPrivateRepoFileV358B(req){
     const segments = decoded.replace(/\\/g, '/').split('/').filter(Boolean);
     for(const segment of segments){
         if(segment === 'database.json' || segment === 'test-password.js') return 'PRIVATE_REPO_FILE';
+        // V359B : bloquer aussi les copies de travail et exports privés du dépôt.
+        if(/^database(?:[ ._-].*)?\.json(?:\..*)?$/.test(segment) ||
+           /^test-password(?:[ ._-].*)?\.js(?:\..*)?$/.test(segment) ||
+           /\.(?:js|html|json)\.(?:txt|bak|old|orig)$/.test(segment) ||
+           /^(?:lisez-moi|resultats-tests)\.txt$/.test(segment)) return 'PRIVATE_REPO_COPY';
+        if(/\.(?:sql|sqlite|sqlite3|bson)(?:\..*)?$/.test(segment)) return 'PRIVATE_DATA_FILE';
         if(/^server(?:[ ._-].*)?\.js(?:\..*)?$/.test(segment) || segment === 'server.js') return 'SERVER_SOURCE';
         if(/\.(?:p12|pfx|jks|keystore|key|pem)$/.test(segment)) return 'PRIVATE_KEY_FILE';
     }
@@ -707,6 +711,7 @@ app.use(async(req,res,next)=>{
         ichefSecuritySourceProbe(req);
 
     if(probe){
+        res.setHeader('Cache-Control','no-store, private');
         void ichefWriteSecurityEvent({
             req,
             severity:'CRITICAL',
@@ -12494,6 +12499,73 @@ async function ichefVideoDeliverPendingV130(socket) {
     }
 }
 
+// === V359B — garde de cohérence des synchronisations historiques ===
+// Compatibilité par défaut : les anciens écrans sans jeton continuent de fonctionner.
+// Ne PAS considérer les anciennes routes comme authentifiées en mode compatibilité.
+function ichefLegacyTenantV359B(value){
+    return typeof value==='string' && /^[a-z0-9_-]{1,120}$/i.test(value.trim()) ? cleanString(value) : '';
+}
+function ichefLegacyClaimsCompatibleV359B(claims,t){
+    if(!claims)return true;
+    return ichefLegacyTenantV359B(claims.tenantID)===t &&
+        claims.accessChannel!=='STAFF_PWA' &&
+        !['STAFF_WHATSAPP_PENDING','RH_STAFF_DOCUMENT_FILE','CLIENT_DOC','STRIPE_INVOICE_PDF_V6'].includes(String(claims.scope||'').toUpperCase());
+}
+function ichefLegacySelectorsCompatibleV359B(t,selectors){
+    return Boolean(t) && selectors.every(v=>v===undefined||v===null||v===''||ichefLegacyTenantV359B(v)===t);
+}
+function ichefLegacyDirectionClaimsV359B(claims,t,device){
+    return Boolean(claims && ichefLegacyClaimsCompatibleV359B(claims,t) &&
+        claims.scope==='OPS_MASTER' && claims.role==='MASTER' &&
+        typeof claims.deviceId==='string' && claims.deviceId.length>0 &&
+        typeof device==='string' && device.trim()===claims.deviceId);
+}
+// Mode strict HTTP expérimental, uniquement TESTENFC, désactivé par défaut.
+// Les écrans historiques ne transmettent pas encore tous le jeton Direction.
+// Ce mode ne sécurise pas les autres API ni les flux Socket.IO historiques.
+async function ichefLegacyHttpGuardV359B(req,res,next){
+    const route=ichefSecurityCanonicalPathV358B(req.path);
+    if(!((route==='/get-current-state' && ['GET','HEAD'].includes(req.method)) ||
+        (route==='/update-order' && req.method==='POST') ||
+        (route==='/api/config/qr-nfc' && req.method==='POST')))return next();
+    const t=ichefLegacyTenantV359B(req.query?.tenantID || (route==='/api/config/qr-nfc'?req.body?.tenantID:''));
+    // Les erreurs de tenant manquant restent gérées par les routes existantes.
+    if(!t && !req.query?.tenantID && !(route==='/api/config/qr-nfc'&&req.body?.tenantID))return next();
+    const deny=(status,code,error)=>{res.setHeader('Cache-Control','no-store, private');return res.status(status).json({success:false,persisted:false,code,error});};
+    if(!ichefLegacySelectorsCompatibleV359B(t,[req.query?.tenantID,req.body?.tenantID,req.headers?.['x-ichef-tenant']]))
+        return deny(403,'LEGACY_TENANT_CONFLICT','Établissement incohérent.');
+    const claims=ichefVerifySignedSession(ichefBearerToken(req));
+    if(!ichefLegacyClaimsCompatibleV359B(claims,t))return deny(403,'LEGACY_SCOPE_DENIED','Session non autorisée pour cette synchronisation.');
+    if(t==='testenfc'&&process.env.ICHEF_LEGACY_HTTP_STRICT_V359B==='true'){
+        if(!ichefLegacyDirectionClaimsV359B(claims,t,req.headers?.['x-ichef-device']))
+            return deny(401,'LEGACY_DIRECTION_REQUIRED','Session Direction signée et appareil requis pour ce test.');
+        try{
+            const tenant=await Tenant.findOne({tenantID:t},{status:1,archivedAt:1,demoExpiration:1}).lean();
+            if(!tenant||tenant.archivedAt||String(tenant.status||'').toUpperCase()!=='ACTIF'||
+                (tenant.demoExpiration&&!(Date.parse(tenant.demoExpiration)>Date.now())))
+                return deny(403,'LEGACY_TENANT_DISABLED','Accès établissement suspendu.');
+        }catch(_){return deny(503,'LEGACY_AUTH_UNAVAILABLE','Contrôle d’accès indisponible.');}
+    }
+    return next();
+}
+function ichefLegacySocketTargetV359B(socket,t,payload={}){
+    const data=socket?.data||{},auth=socket?.handshake?.auth||{},query=socket?.handshake?.query||{};
+    if(!ichefLegacySelectorsCompatibleV359B(t,[data.tenantID,auth.tenantID,query.tenantID,payload?.tenantID]))return false;
+    if(ichefLegacyTenantV359B(t)!==t||data.staffRealtimeTenantID||
+       ['PORTAIL_STAFF','PORTAIL-STAFF','STAFF_PORTAL'].includes(String(data.page||'').toUpperCase()))return false;
+    // Un jeton fourni ne doit pas contredire le tenant ou le canal métier.
+    for(const token of [auth.token,auth.accessToken,payload?.token,payload?.accessToken]){
+        if(typeof token==='string'&&token.length<=8192 && !ichefLegacyClaimsCompatibleV359B(ichefVerifySignedSession(token),t))return false;
+    }
+    return true;
+}
+function ichefLegacyStaffJoinCompatibleV359B(socket,validated){
+    const data=socket?.data||{};
+    return !data.tenantID && (!data.staffRealtimeTenantID ||
+        (data.staffRealtimeTenantID===validated.tenantID && String(data.staffRealtimeStaffId||'')===String(validated.claims.staffId)));
+}
+// === fin V359B ===
+
 io.on("connection", socket => {
 const connectedAt = Date.now();
 const currentTransport = () => socket?.conn?.transport?.name || 'unknown';
@@ -12865,11 +12937,16 @@ return;
 }
 const room = ichefStaffRealtimeRoom(validated.tenantID);
 if (!room) return;
+if(!ichefLegacyStaffJoinCompatibleV359B(socket,validated)){
+    socket.emit('staff-realtime-error',{success:false,error:'Canal ou identité Socket incompatible. Reconnectez-vous.'});
+    return;
+}
+// Réserver l'identité avant le premier await pour empêcher deux joins concurrents.
+socket.data.staffRealtimeTenantID = validated.tenantID;
+socket.data.staffRealtimeStaffId = String(validated.claims.staffId);
 await socket.join(room);
 const staffUserRoom = ichefStaffUserRoom(validated.tenantID, validated.claims.staffId);
 if (staffUserRoom) await socket.join(staffUserRoom);
-socket.data.staffRealtimeTenantID = validated.tenantID;
-socket.data.staffRealtimeStaffId = String(validated.claims.staffId);
 socket.data.staffRealtimeDeviceId = validated.deviceId;
 socket.data.staffRealtimeName = String(
 validated.staff?.name ||
@@ -12925,6 +13002,10 @@ socket.handshake?.auth?.tenantID ||
 socket.handshake?.query?.tenantID
 );
 if (!safeID) return;
+if(!ichefLegacySocketTargetV359B(socket,safeID,payloadObject)){
+    socket.emit('ichef-auth-error',{success:false,error:'Établissement ou canal Socket incompatible. Reconnectez-vous.'});
+    return;
+}
 const page = ichefSocketPageName(socket, payloadObject);
 
 // Sécurité V102 : le Portail Staff ne rejoint jamais la room tenant qui
@@ -13051,6 +13132,7 @@ socket.data?.tenantID ||
 socket.handshake?.auth?.tenantID
 );
 if (!safeID) return;
+if(!ichefLegacySocketTargetV359B(socket,safeID,payload))return;
 const state = await AppState
 .findOne({ tenantID: safeID })
 .lean();
@@ -13089,7 +13171,7 @@ socket.data?.tenantID ||
 socket.handshake?.auth?.tenantID
 );
 const joinedID = cleanString(socket.data?.tenantID || '');
-if (!safeID || (joinedID && joinedID !== safeID)) {
+if (!safeID || (joinedID && joinedID !== safeID) || !ichefLegacySocketTargetV359B(socket,safeID,packet)) {
 return ack({ success:false, error:'Tenant Socket invalide.' });
 }
 const terminal = String(packet?.terminal || socket.data?.page || 'PAD').trim().toUpperCase();
@@ -13171,7 +13253,7 @@ payload.department
 const config = department
 ? MENU_SYNC_KEYS[department]
 : null;
-if (!safeID || !config) {
+if (!safeID || !config || !ichefLegacySocketTargetV359B(socket,safeID,payload)) {
 const error =
 "Restaurant ou département invalide.";
 if (typeof callback === "function") {
@@ -13322,7 +13404,8 @@ const safeID = cleanString(
 payload.tenantID ||
 socket.data.tenantID
 );
-if (!safeID) {
+if (!safeID || !ichefLegacySocketTargetV359B(socket,safeID,payload)) {
+if(typeof callback==='function')callback({success:false,error:'Établissement ou canal Socket incompatible.'});
 return;
 }
 const currentState =
@@ -13353,7 +13436,7 @@ error:
 );
 socket.on('orderUpdated', payload => {
 const safeID = cleanString(payload?.tenantID || socket.data?.tenantID);
-if (!safeID || safeID !== socket.data?.tenantID) return;
+if (!safeID || safeID !== socket.data?.tenantID || !ichefLegacySocketTargetV359B(socket,safeID,payload)) return;
 io.to(safeID).emit('server-state-changed', {
 tenantID: safeID,
 tableId: String(payload?.tableId || ''),
@@ -13363,7 +13446,7 @@ timestamp: new Date().toISOString()
 });
 socket.on('updateState', payload => {
 const safeID = cleanString(payload?.tenantID || socket.data?.tenantID);
-if (!safeID || safeID !== socket.data?.tenantID) return;
+if (!safeID || safeID !== socket.data?.tenantID || !ichefLegacySocketTargetV359B(socket,safeID,payload)) return;
 socket.to(safeID).emit('server-state-changed', {
 tenantID: safeID,
 tableId: String(payload?.tableId || payload?.key || ''),
@@ -13396,6 +13479,7 @@ console.log(
 );
 });
 });
+app.use(ichefLegacyHttpGuardV359B);
 app.get('/get-current-state', async (req, res) => {
 const startedAt = Date.now();
 try {
@@ -20253,15 +20337,15 @@ function ichefStaffRequestIsMobile(req={}){
 }
 
 function ichefStaffRequestRequiresInstalledPwa(req={}){
-    // L'installation PWA améliore l'expérience mais ne remplace jamais
-    // PIN, session signée, activation, appareil de confiance ou WhatsApp.
-    //
-    // Sur mobile, on ne bloque donc pas l'authentification si le navigateur
-    // n'a pas encore proposé l'installation PWA.
-    return (
-        ICHEF_STAFF_PWA_REQUIRED === true &&
-        !ichefStaffRequestIsMobile(req)
-    );
+    // V359A : même règle sur mobile et ordinateur. Le signal PWA reste
+    // déclaratif : il ne remplace ni l'identité ni l'appareil activé.
+    return ICHEF_STAFF_PWA_REQUIRED === true;
+}
+function ichefStaffRejectBrowserV359(req,res){
+    if(!ichefStaffRequestRequiresInstalledPwa(req)||ichefStaffRequestIsPwa(req))return false;
+    res.setHeader('Cache-Control','no-store, private');
+    res.status(428).json({success:false,code:'STAFF_PWA_REQUIRED',pwaRequired:true,error:'Installez et ouvrez iCHEF Staff depuis son icône.'});
+    return true;
 }
 
 function ichefStaffNormalizePhone(value=''){
@@ -23796,6 +23880,8 @@ async function ichefStaffNumericAttemptV351(tenantID,staffId){
 // La connexion existante assure toujours : établissement, compte actif,
 // appareil de confiance, OTP et session. Le nouveau controle intervient AVANT.
 app.post('/api/staff/login',async(req,res,next)=>{
+    // V359A : aucun essai de mot de passe ni quota consommé en mode navigateur.
+    if(ichefStaffRejectBrowserV359(req,res))return;
     let tenantID='';
     const enteredId=String(req.body?.staffId||req.body?.id||'').trim();
     const deviceId=String(req.body?.deviceId||req.headers?.['x-ichef-device']||'').trim();
@@ -40849,6 +40935,8 @@ const ichefNfc357Token = () => nodeCrypto.randomBytes(24).toString('hex');
 const ichefNfc357ValidToken = v => typeof v === 'string' && /^[a-f0-9]{48}$/.test(v);
 const ichefNfc357ValidPin = v => typeof v === 'string' && /^\d{6,12}$/.test(v) && !/^(\d)\1+$/.test(v) && !'012345678901234567890'.includes(v) && !'98765432109876543210'.includes(v);
 function ichefNfc357Scrypt(pin,salt){return new Promise((resolve,reject)=>nodeCrypto.scrypt(pin,Buffer.from(salt,'hex'),32,{N:16384,r:8,p:1,maxmem:64*1024*1024},(e,k)=>e?reject(e):resolve(k.toString('hex'))));}
+// V359A : capacité de configuration pilote (300 badges + équipements communs).
+const ICHEF_NFC_EQUIPMENT_LIMIT_V359 = 500;
 const ichefNfc357Col = () => mongoose.connection.collection('ichef_nfc_v357_pilot');
 function ichefNfc357Tenant(req){const t=cleanString(req.body?.tenantID || req.query?.tenantID || '');return [req.body?.tenantID,req.query?.tenantID,req.headers?.['x-ichef-tenant']].every(v=>v===undefined||typeof v==='string'&&cleanString(v)===t)?t:'';}
 function ichefNfc357Error(status,message){throw Object.assign(new Error(message),{status357:status});}
@@ -40888,10 +40976,13 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
         if(!tenant||tenant.archivedAt||String(tenant.status||'').toUpperCase()!=='ACTIF'||!ichefModuleIsEnabled(tenant,'rh.html')||(tenant.demoExpiration&&!(Date.parse(tenant.demoExpiration)>Date.now())))ichefNfc357Error(403,'Accès RH non autorisé.');
         const col=ichefNfc357Col();
         if(['list','issue','revoke'].includes(op)){
+            // V359A : le paramétrage RH n'est pas accessible depuis un mobile détecté,
+            // même si le pilote brigade est désactivé. La session RH reste indispensable.
+            if(ichefMobileUserAgentV358(req))ichefNfc357Error(403,'Configuration NFC réservée à RH sur ordinateur.');
             const a=await ichefLoadRhPlanningManagerSession(req);
             if(!a.ok||a.tenantID!==t||!a.claims?.actorId)ichefNfc357Error(401,'Connexion Direction / RH requise.');
             if(op==='list'){
-                const rows=await col.find({tenantID:t,kind:{$in:['phone','badge','terminal']},revokedAt:null},{projection:{_id:1,kind:1,label:1,staffId:1,createdAt:1}}).limit(200).toArray();
+                const rows=await col.find({tenantID:t,kind:{$in:['phone','badge','terminal']},revokedAt:null},{projection:{_id:1,kind:1,label:1,staffId:1,createdAt:1}}).limit(ICHEF_NFC_EQUIPMENT_LIMIT_V359).toArray();
                 return res.json({success:true,rows:rows.map(x=>({id:x._id,kind:x.kind,label:x.label,staffId:x.staffId||'',createdAt:x.createdAt})),staff:await ichefNfc357StaffList(t)});
             }
             if(op==='revoke'){
@@ -40907,7 +40998,7 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
             if(!label)ichefNfc357Error(400,'Nom requis.');
             const staffId=kind==='badge'&&typeof b.staffId==='string'?b.staffId:'';
             if(kind==='badge'&&(!staffId||!(await ichefNfc357StaffList(t)).some(x=>x.id===staffId)||!ichefNfc357ValidPin(b.pin)))ichefNfc357Error(400,'Collaborateur actif et PIN distinct de 6 à 12 chiffres non trivial requis.');
-            if(await col.countDocuments({tenantID:t,kind:{$in:['phone','badge','terminal']},revokedAt:null})>=200)ichefNfc357Error(409,'Limite pilote atteinte. Révoquez un équipement.');
+            if(await col.countDocuments({tenantID:t,kind:{$in:['phone','badge','terminal']},revokedAt:null})>=ICHEF_NFC_EQUIPMENT_LIMIT_V359)ichefNfc357Error(409,'Limite pilote atteinte. Révoquez un équipement.');
             const token=ichefNfc357Token(),row={_id:kind+':'+ichefNfc357Hash(token),tenantID:t,kind,label,staffId,createdAt:new Date(),revokedAt:null};
             if(kind==='badge'){row.salt=nodeCrypto.randomBytes(16).toString('hex');row.pinHash=await ichefNfc357Scrypt(b.pin,row.salt);}
             // Enregistrer le nouveau badge avant de révoquer l'ancien. Aucun PIN RH modifié.
@@ -40918,8 +41009,9 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
         }
         let staffId,deviceId,mode;
         if(op==='phone'){
+            if(ichefStaffRejectBrowserV359(req,res))return;
             const a=await ichefLoadActiveStaffSession(req);
-            if(!a.ok||a.tenantID!==t||a.claims?.deviceTrusted!==true||!a.claims?.deviceId)ichefNfc357Error(401,'Session STAFF et téléphone activé requis.');
+            if(!a.ok||a.tenantID!==t||a.claims?.accessChannel!=='STAFF_PWA'||a.claims?.deviceTrusted!==true||!a.claims?.deviceId)ichefNfc357Error(401,'Session STAFF et téléphone activé requis.');
             staffId=String(a.claims.staffId);deviceId=String(a.claims.deviceId);
             if(!await IchefStaffTrustedDevice.findOne({tenantID:t,staffId,deviceHash:ichefStaffDeviceHash(deviceId),revokedAt:null},{_id:1}).lean())ichefNfc357Error(403,'Téléphone non autorisé.');
             if(!await ichefNfc357Credential(t,'phone',b.token))ichefNfc357Error(403,'Puce restaurant inconnue ou révoquée.');
@@ -41063,9 +41155,6 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
-
-
-
 
 
 
