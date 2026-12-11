@@ -6,6 +6,11 @@
 
 
 
+
+
+
+
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -9569,6 +9574,7 @@ const [tenant, existingRhState] = await Promise.all([
   ).lean()
 ]);
 rhStagesMs.read = Date.now() - rhReadAt;
+const rhSnapshot359D = ichefNfc357Enabled(safeID) && existingRhState ? ichefNfcPunchSnapshotV359D(safeID,existingRhState) : null;
 if (!tenant) {
 return res
 .status(404)
@@ -9882,8 +9888,8 @@ new Date()
 };
 }
 const rhSaveAt = Date.now();
-await AppState.updateOne(
-{ tenantID: safeID },
+const rhWrite359D = await AppState.updateOne(
+rhSnapshot359D || { tenantID: safeID },
 {
 $set: {
 'activeOrders.PUNCHES_MASTER': state.activeOrders.PUNCHES_MASTER,
@@ -9891,8 +9897,9 @@ $set: {
 'activeOrders.STAFF_ACCESS': state.activeOrders.STAFF_ACCESS
 }
 },
-{ upsert: true }
+{ upsert: !rhSnapshot359D }
 );
+if(rhSnapshot359D && rhWrite359D.matchedCount!==1)return res.status(409).json({success:false,code:'RH_CONCURRENT_CHANGE',error:'Un changement RH simultané a été détecté. Vérifiez votre historique puis recommencez si nécessaire.'});
 rhStagesMs.stateWrite = Date.now() - rhSaveAt;
 // V246 : la preuve photo et le scellement d'audit sont obligatoirement
 // attendus avant de confirmer le pointage. Ils concernent des collections
@@ -40938,6 +40945,68 @@ function ichefNfc357Scrypt(pin,salt){return new Promise((resolve,reject)=>nodeCr
 // V359A : capacité de configuration pilote (300 badges + équipements communs).
 const ICHEF_NFC_EQUIPMENT_LIMIT_V359 = 500;
 const ichefNfc357Col = () => mongoose.connection.collection('ichef_nfc_v357_pilot');
+// === V359D — NTAG 424 DNA, profil AES SDM UID + compteur en clair, MAC sans données supplémentaires ===
+// Pilote TESTENFC uniquement. Les clés sont privées, uniques et distinctes du MASTER_KEY.
+function ichefNfcSdmModeV359D(){return process.env.ICHEF_NFC_SDM_V359D==='true';}
+function ichefNfcSdmRegistryV359D(){
+ const raw=String(process.env.ICHEF_NFC_SDM_KEYS_V359D||'');
+ if(!raw||raw.length>32000)return null;
+ try{
+  const parsed=JSON.parse(raw), result=new Map(),keys=new Set();
+  if(!parsed||Array.isArray(parsed)||typeof parsed!=='object')return null;
+  for(const [uid,key] of Object.entries(parsed)){
+   if(!/^[A-F0-9]{14}$/.test(uid)||typeof key!=='string'||!/^[a-fA-F0-9]{32}$/.test(key)||/^(..)(?:\1){15}$/i.test(key)||keys.has(key.toLowerCase()))return null;
+   if(ichefMasterKeyIsValid(key))return null;
+   keys.add(key.toLowerCase());result.set(uid,Buffer.from(key,'hex'));
+  }
+  return result.size&&result.size<=100?result:null;
+ }catch(_){return null;}
+}
+function ichefNfcCmacV359D(key,message){
+ // AES-CMAC RFC 4493 / NIST SP 800-38B. No dependencies.
+ const aes=block=>{const c=nodeCrypto.createCipheriv('aes-128-ecb',key,null);c.setAutoPadding(false);return Buffer.concat([c.update(block),c.final()]);};
+ const xor=(a,b)=>Buffer.from(a.map((x,i)=>x^b[i]));
+ const dbl=a=>{const out=Buffer.alloc(16);let carry=0;for(let i=15;i>=0;i--){out[i]=((a[i]<<1)|carry)&255;carry=a[i]>>>7;}if(carry)out[15]^=0x87;return out;};
+ const k1=dbl(aes(Buffer.alloc(16))),k2=dbl(k1),complete=message.length>0&&message.length%16===0;
+ const n=Math.max(1,Math.ceil(message.length/16));let last=Buffer.alloc(16),state=Buffer.alloc(16);
+ message.copy(last,0,(n-1)*16);if(!complete)last[message.length%16]=0x80;
+ last=xor(last,complete?k1:k2);
+ for(let i=0;i<n-1;i++)state=aes(xor(state,message.subarray(i*16,i*16+16)));
+ return aes(xor(state,last));
+}
+function ichefNfcSdmSessionV359D(key,uid,counter){
+ const le=Buffer.alloc(3);le.writeUIntLE(counter,0,3);
+ return ichefNfcCmacV359D(key,Buffer.concat([Buffer.from('3cc300010080','hex'),Buffer.from(uid,'hex'),le]));
+}
+function ichefNfcSdmVerifyV359D(key,proof){
+ if(!Buffer.isBuffer(key)||key.length!==16||!proof||typeof proof!=='object'||Array.isArray(proof)||Object.keys(proof).length!==3||typeof proof.uid!=='string'||typeof proof.ctr!=='string'||typeof proof.mac!=='string'||!/^[A-F0-9]{14}$/.test(proof.uid)||!/^[A-F0-9]{6}$/.test(proof.ctr)||!/^[A-F0-9]{16}$/.test(proof.mac))return null;
+ const counter=parseInt(proof.ctr,16);if(counter<1||counter>=0xffffff)return null;
+ const full=ichefNfcCmacV359D(ichefNfcSdmSessionV359D(key,proof.uid,counter),Buffer.alloc(0));
+ const mac=Buffer.from([...full].filter((_,i)=>i%2===1));
+ return nodeCrypto.timingSafeEqual(mac,Buffer.from(proof.mac,'hex'))?counter:null;
+}
+async function ichefNfcSdmConsumeV359D(t,proof){
+ const keys=ichefNfcSdmRegistryV359D();if(!keys)ichefNfc357Error(503,'Mode NFC sécurisé non configuré. Contactez RH.');
+ const key=keys.get(proof?.uid),counter=ichefNfcSdmVerifyV359D(key,proof);
+ if(counter===null)ichefNfc357Error(403,'Puce sécurisée inconnue ou signature invalide.');
+ // Compteur haut persistant, unique par puce et établissement. Pas de TTL ni de remise à zéro.
+ const _id='sdm359d:'+ichefNfc357Hash(JSON.stringify([t,proof.uid]));
+ try{
+  const r=await ichefNfc357Col().updateOne({_id,tenantID:t,kind:'sdm359d',counter:{$lt:counter}},{$set:{counter,updatedAt:new Date()},$setOnInsert:{tenantID:t,kind:'sdm359d'}},{upsert:true});
+  if(r.modifiedCount!==1&&r.upsertedCount!==1)ichefNfc357Error(409,'Lecture déjà utilisée. Approchez à nouveau la puce.');
+ }catch(e){if(e.code===11000)ichefNfc357Error(409,'Lecture déjà utilisée. Approchez à nouveau la puce.');throw e;}
+ // Une preuve consommée n'est jamais réutilisée, même si l'écriture RH échoue.
+}
+function ichefNfcPunchSnapshotV359D(t,state){
+ const filter={tenantID:t};
+ for(const field of ['PUNCHES_MASTER','RH_TIMESHEET_REAL','STAFF_ACCESS']){
+  const value=state?.activeOrders?.[field];
+  filter['activeOrders.'+field]=value===undefined?{$exists:false}:{$eq:value};
+ }
+ return filter;
+}
+// === fin V359D ===
+
 function ichefNfc357Tenant(req){const t=cleanString(req.body?.tenantID || req.query?.tenantID || '');return [req.body?.tenantID,req.query?.tenantID,req.headers?.['x-ichef-tenant']].every(v=>v===undefined||typeof v==='string'&&cleanString(v)===t)?t:'';}
 function ichefNfc357Error(status,message){throw Object.assign(new Error(message),{status357:status});}
 let ichefNfc357QuotaIndex;
@@ -40960,7 +41029,8 @@ async function ichefNfc357StaffList(t){
 }
 app.get('/api/rh/nfc/v357/status',(req,res)=>{
     res.setHeader('Cache-Control','no-store');
-    return res.json({success:true,enabled:ichefNfc357Enabled(ichefNfc357Tenant(req))&&mongoose.connection.readyState===1});
+    const enabled=ichefNfc357Enabled(ichefNfc357Tenant(req))&&mongoose.connection.readyState===1;
+    return res.json({success:true,enabled,phoneMode:ichefNfcSdmModeV359D()?'SDM':'STATIC_PILOT',secureReady:enabled&&ichefNfcSdmModeV359D()&&Boolean(ichefNfcSdmRegistryV359D())});
 });
 app.post('/api/rh/nfc/v357',async(req,res)=>{
     res.setHeader('Cache-Control','no-store, private');
@@ -40993,6 +41063,7 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
                 return res.json({success:true});
             }
             const kind=b.kind;
+            if(kind==='phone'&&ichefNfcSdmModeV359D())ichefNfc357Error(409,'Mode sécurisé : utilisez une puce NTAG 424 DNA personnalisée. Les puces statiques ne sont plus acceptées.');
             if(!['phone','badge','terminal'].includes(kind))ichefNfc357Error(400,'Type incorrect.');
             const label=typeof b.label==='string'?b.label.trim().slice(0,100):'';
             if(!label)ichefNfc357Error(400,'Nom requis.');
@@ -41014,8 +41085,14 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
             if(!a.ok||a.tenantID!==t||a.claims?.accessChannel!=='STAFF_PWA'||a.claims?.deviceTrusted!==true||!a.claims?.deviceId)ichefNfc357Error(401,'Session STAFF et téléphone activé requis.');
             staffId=String(a.claims.staffId);deviceId=String(a.claims.deviceId);
             if(!await IchefStaffTrustedDevice.findOne({tenantID:t,staffId,deviceHash:ichefStaffDeviceHash(deviceId),revokedAt:null},{_id:1}).lean())ichefNfc357Error(403,'Téléphone non autorisé.');
-            if(!await ichefNfc357Credential(t,'phone',b.token))ichefNfc357Error(403,'Puce restaurant inconnue ou révoquée.');
-            mode='PHONE';
+            if(ichefNfcSdmModeV359D()){
+                if(b.token!==undefined)ichefNfc357Error(403,'Puce statique refusée en mode sécurisé.');
+                await ichefNfcSdmConsumeV359D(t,b.proof);mode='PHONE_SDM';
+            }else{
+                if(b.proof!==undefined)ichefNfc357Error(403,'Mode NFC sécurisé non activé.');
+                if(!await ichefNfc357Credential(t,'phone',b.token))ichefNfc357Error(403,'Puce restaurant inconnue ou révoquée.');
+                mode='PHONE';
+            }
         }else if(op==='badge'){
             const terminal=await ichefNfc357Credential(t,'terminal',b.terminalToken);
             const badge=await ichefNfc357Credential(t,'badge',b.token);
@@ -41155,6 +41232,9 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
+
+
+
 
 
 
