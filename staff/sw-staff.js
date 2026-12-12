@@ -1,22 +1,24 @@
 
+
+
 'use strict';
 /*
  * iCHEF Staff V232 — Correctif PWA et icones.
- * Périmètre strict : /portail-staff.html + manifest / icones Staff.
+ * Périmètre strict : /staff/portail-staff.html + manifest / icones Staff.
  * Aucun accès aux API, sessions, PIN, invitations, Socket.IO ou autres modules.
  */
-const VERSION = '343';
-const CACHE = `ichef-staff-shell-v${VERSION}`;
+const VERSION = '359F';
+const CACHE = `ichef-staff-folder-shell-v${VERSION}`;
 const ORIGIN = self.location.origin;
-const APP = '/portail-staff.html';
-const MANIFEST = '/manifest-staff.json';
+const APP = '/staff/portail-staff.html';
+const MANIFEST = '/staff/manifest-staff.json';
 const ICONS = [
   '/ichef-staff.png',
   '/ichef-staff-192.png',
   '/ichef-staff-512.png',
   '/ichef-staff-maskable-512.png'
 ];
-const ASSETS = [MANIFEST, ...ICONS];
+const ASSETS = [MANIFEST, ...ICONS, '/logo-ichef.png'];
 
 // Pas de copie HTML persistante : les écrans de connexion / activation
 // doivent provenir de la version courante du serveur et jamais d'un vieux cache.
@@ -43,7 +45,7 @@ self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
     await Promise.all(keys
-      .filter(key => key.startsWith('ichef-staff-shell-v') && key !== CACHE)
+      .filter(key => key.startsWith('ichef-staff-folder-shell-v') && key !== CACHE)
       .map(key => caches.delete(key)));
     await self.clients.claim();
   })());
@@ -61,7 +63,7 @@ self.addEventListener('fetch', event => {
   // Ne JAMAIS intercepter les endpoints d'authentification ou les autres apps.
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/socket.io/')) return;
 
-  if (request.mode === 'navigate' && url.pathname === APP) {
+  if (request.mode === 'navigate' && (url.pathname === APP || url.pathname === '/staff/installer-staff.html')) {
     event.respondWith((async () => {
       try {
         // Conserve les paramètres et fragments coté navigateur ; aucune
@@ -105,19 +107,24 @@ self.addEventListener('push',event=>{
   event.waitUntil(self.registration.showNotification(title,{
     body,icon:'/ichef-staff-192.png',badge:'/ichef-staff-192.png',
     tag:typeof data.tag==='string'?data.tag:'ichef-notification',
-    data:{url:'/portail-staff.html'},renotify:false
+    data:{url:'/staff/portail-staff.html'},renotify:false
   }));
 });
 self.addEventListener('notificationclick',event=>{
   event.notification.close();
   event.waitUntil((async()=>{
     const all=await self.clients.matchAll({type:'window',includeUncontrolled:true});
-    const found=all.find(c=>{try{return new URL(c.url).origin===self.location.origin&&new URL(c.url).pathname==='/portail-staff.html';}catch(_){return false;}});
+    const found=all.find(c=>{try{return new URL(c.url).origin===self.location.origin&&new URL(c.url).pathname==='/staff/portail-staff.html';}catch(_){return false;}});
     if(found){await found.focus();return;}
-    await self.clients.openWindow('/portail-staff.html');
+    await self.clients.openWindow('/staff/portail-staff.html');
   })());
 });
 
+<!DOCTYPE html> <html lang="fr"> <head> <meta charset="UTF-8"> <meta name="view…
+Ajout du texte collé…
+
+<!DOCTYPE html> <html lang="fr"> <head> <meta charset="UTF-8"> <meta name="view…
+Ajout du texte collé…
 
 
 
