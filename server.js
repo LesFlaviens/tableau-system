@@ -41006,6 +41006,45 @@ function ichefNfcPunchSnapshotV359D(t,state){
  return filter;
 }
 // === fin V359D ===
+// V360 ONE TOUCH: pilote opt-in. Clés de badges distinctes des puces collectives.
+const ichefOneTouchEnabled360 = t => ichefNfc357Enabled(t) && process.env.ICHEF_ONE_TOUCH_V360 === 'true';
+const ichefHybridModes360 = ['MOBILE','BADGE','HYBRID'];
+async function ichefHybridMode360(t){
+ if(!ichefOneTouchEnabled360(t))return 'LEGACY';
+ const row=await ichefNfc357Col().findOne({_id:'hybrid360:'+t,tenantID:t,kind:'hybrid360'});
+ if(!row)return 'HYBRID';
+ if(!ichefHybridModes360.includes(row.mode))ichefNfc357Error(503,'Configuration hybride invalide.');
+ return row.mode;
+}
+function ichefBadgeKeys360(){
+ try{
+  const raw=String(process.env.ICHEF_ONE_TOUCH_KEYS_V360||'');if(!raw||raw.length>32000)return null;
+  const data=JSON.parse(raw),out=new Map(),used=new Set();
+  if(!data||Array.isArray(data)||typeof data!=='object')return null;
+  const phone=ichefNfcSdmRegistryV359D();
+  if(process.env.ICHEF_NFC_SDM_KEYS_V359D&&!phone)return null;
+  for(const [uid,key] of Object.entries(data)){
+   if(!/^[A-F0-9]{14}$/.test(uid)||typeof key!=='string'||!/^[a-fA-F0-9]{32}$/.test(key)||/^(..)(?:\1){15}$/i.test(key)||used.has(key.toLowerCase())||ichefMasterKeyIsValid(key)||phone?.has(uid))return null;
+   const k=Buffer.from(key,'hex');if(phone&&[...phone.values()].some(x=>x.equals(k)))return null;
+   used.add(key.toLowerCase());out.set(uid,k);
+  }
+  return out.size&&out.size<=300?out:null;
+ }catch(_){return null;}
+}
+async function ichefVerifyOneTouch360(t,b){
+ const terminal=await ichefNfc357Credential(t,'terminal360',b.terminalToken);
+ if(!terminal)ichefNfc357Error(403,'Borne ONE TOUCH non autorisée.');
+ const keys=ichefBadgeKeys360();if(!keys)ichefNfc357Error(503,'Clés ONE TOUCH non configurées.');
+ const uid=b.proof?.uid;
+ if(typeof uid!=='string'||!/^[A-F0-9]{14}$/.test(uid))ichefNfc357Error(403,'Badge non reconnu.');
+ const counter=ichefNfcSdmVerifyV359D(keys.get(uid),b.proof);
+ if(counter===null)ichefNfc357Error(403,'Signature du badge invalide.');
+ // Liaison RH, révocation et consommation anti-rejeu dans la même opération atomique.
+ const row=await ichefNfc357Col().findOneAndUpdate({_id:'badge360:'+ichefNfc357Hash(JSON.stringify([t,uid])),tenantID:t,kind:'badge360',revokedAt:null,counter:{$lt:counter}},{$set:{counter,updatedAt:new Date()}},{returnDocument:'after',includeResultMetadata:false});
+ if(!row||!row.staffId)ichefNfc357Error(409,'Badge non attribué, révoqué ou lecture déjà utilisée.');
+ return {staffId:String(row.staffId),deviceId:'nfc360_'+terminal._id.split(':')[1].slice(0,32)};
+}
+// === fin V360 ===
 
 function ichefNfc357Tenant(req){const t=cleanString(req.body?.tenantID || req.query?.tenantID || '');return [req.body?.tenantID,req.query?.tenantID,req.headers?.['x-ichef-tenant']].every(v=>v===undefined||typeof v==='string'&&cleanString(v)===t)?t:'';}
 function ichefNfc357Error(status,message){throw Object.assign(new Error(message),{status357:status});}
@@ -41027,10 +41066,13 @@ async function ichefNfc357StaffList(t){
     const s=await AppState.findOne({tenantID:t},{'activeOrders.STAFF_ACCESS':1}).lean();
     return ichefStaffPortalArray(s?.activeOrders?.STAFF_ACCESS).filter(x=>x?.active!==false&&x?.id).map(x=>({id:String(x.id),name:String(x.name||'Collaborateur').slice(0,140)}));
 }
-app.get('/api/rh/nfc/v357/status',(req,res)=>{
+app.get('/api/rh/nfc/v357/status',async(req,res)=>{
     res.setHeader('Cache-Control','no-store');
-    const enabled=ichefNfc357Enabled(ichefNfc357Tenant(req))&&mongoose.connection.readyState===1;
-    return res.json({success:true,enabled,phoneMode:ichefNfcSdmModeV359D()?'SDM':'STATIC_PILOT',secureReady:enabled&&ichefNfcSdmModeV359D()&&Boolean(ichefNfcSdmRegistryV359D())});
+    const t=ichefNfc357Tenant(req),enabled=ichefNfc357Enabled(t)&&mongoose.connection.readyState===1;
+    try{
+      const mode=enabled?await ichefHybridMode360(t):'LEGACY';
+      return res.json({success:true,enabled,phoneAvailable:enabled&&mode!=='BADGE',hybridMode:mode,oneTouchReady:enabled&&ichefOneTouchEnabled360(t)&&mode!=='MOBILE'&&Boolean(ichefBadgeKeys360()),phoneMode:ichefNfcSdmModeV359D()?'SDM':'STATIC_PILOT',secureReady:enabled&&ichefNfcSdmModeV359D()&&Boolean(ichefNfcSdmRegistryV359D())});
+    }catch(_){return res.status(503).json({success:false,enabled:false});}
 });
 app.post('/api/rh/nfc/v357',async(req,res)=>{
     res.setHeader('Cache-Control','no-store, private');
@@ -41045,31 +41087,47 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
         const tenant=await Tenant.findOne({tenantID:t},{tenantID:1,status:1,archivedAt:1,demoExpiration:1,moduleAccess:1}).lean();
         if(!tenant||tenant.archivedAt||String(tenant.status||'').toUpperCase()!=='ACTIF'||!ichefModuleIsEnabled(tenant,'rh.html')||(tenant.demoExpiration&&!(Date.parse(tenant.demoExpiration)>Date.now())))ichefNfc357Error(403,'Accès RH non autorisé.');
         const col=ichefNfc357Col();
-        if(['list','issue','revoke'].includes(op)){
+        if(['list','issue','revoke','hybridMode360'].includes(op)){
             // V359A : le paramétrage RH n'est pas accessible depuis un mobile détecté,
             // même si le pilote brigade est désactivé. La session RH reste indispensable.
             if(ichefMobileUserAgentV358(req))ichefNfc357Error(403,'Configuration NFC réservée à RH sur ordinateur.');
             const a=await ichefLoadRhPlanningManagerSession(req);
             if(!a.ok||a.tenantID!==t||!a.claims?.actorId)ichefNfc357Error(401,'Connexion Direction / RH requise.');
+            const hybrid=ichefOneTouchEnabled360(t),kinds=['phone','badge','terminal','badge360','terminal360'];
+            if(op==='hybridMode360'){
+                if(!hybrid||!ichefHybridModes360.includes(b.mode))ichefNfc357Error(400,'Mode hybride indisponible ou incorrect.');
+                await col.updateOne({_id:'hybrid360:'+t,tenantID:t,kind:'hybrid360'},{$set:{mode:b.mode,updatedAt:new Date()},$setOnInsert:{tenantID:t,kind:'hybrid360'}},{upsert:true});
+                await ichefWriteSecurityEvent({req,tenantID:t,type:'NFC360_MODE',detail:'Mode de pointage NFC modifié.'});
+                return res.json({success:true,mode:b.mode});
+            }
             if(op==='list'){
-                const rows=await col.find({tenantID:t,kind:{$in:['phone','badge','terminal']},revokedAt:null},{projection:{_id:1,kind:1,label:1,staffId:1,createdAt:1}}).limit(ICHEF_NFC_EQUIPMENT_LIMIT_V359).toArray();
-                return res.json({success:true,rows:rows.map(x=>({id:x._id,kind:x.kind,label:x.label,staffId:x.staffId||'',createdAt:x.createdAt})),staff:await ichefNfc357StaffList(t)});
+                const rows=await col.find({tenantID:t,kind:{$in:kinds},revokedAt:null},{projection:{_id:1,kind:1,label:1,staffId:1,createdAt:1}}).limit(ICHEF_NFC_EQUIPMENT_LIMIT_V359).toArray();
+                return res.json({success:true,hybrid,mode:await ichefHybridMode360(t),rows:rows.map(x=>({id:x._id,kind:x.kind,label:x.label,staffId:x.staffId||'',createdAt:x.createdAt})),staff:await ichefNfc357StaffList(t)});
             }
             if(op==='revoke'){
-                if(typeof b.id!=='string'||!/^(phone|badge|terminal):[a-f0-9]{64}$/.test(b.id))ichefNfc357Error(400,'Identifiant invalide.');
-                const r=await col.updateOne({_id:b.id,tenantID:t,kind:{$in:['phone','badge','terminal']},revokedAt:null},{$set:{revokedAt:new Date()}});
+                if(typeof b.id!=='string'||!/^(phone|badge|terminal|badge360|terminal360):[a-f0-9]{64}$/.test(b.id))ichefNfc357Error(400,'Identifiant invalide.');
+                const r=await col.updateOne({_id:b.id,tenantID:t,kind:{$in:kinds},revokedAt:null},{$set:{revokedAt:new Date()}});
                 if(!r.modifiedCount)ichefNfc357Error(404,'Équipement non trouvé.');
                 await ichefWriteSecurityEvent({req,tenantID:t,type:'NFC357_PILOT_REVOKE',detail:'Équipement NFC pilote révoqué.'});
                 return res.json({success:true});
             }
             const kind=b.kind;
             if(kind==='phone'&&ichefNfcSdmModeV359D())ichefNfc357Error(409,'Mode sécurisé : utilisez une puce NTAG 424 DNA personnalisée. Les puces statiques ne sont plus acceptées.');
-            if(!['phone','badge','terminal'].includes(kind))ichefNfc357Error(400,'Type incorrect.');
+            if(!kinds.includes(kind)||(!hybrid&&['badge360','terminal360'].includes(kind)))ichefNfc357Error(400,'Type incorrect ou pilote désactivé.');
             const label=typeof b.label==='string'?b.label.trim().slice(0,100):'';
             if(!label)ichefNfc357Error(400,'Nom requis.');
-            const staffId=kind==='badge'&&typeof b.staffId==='string'?b.staffId:'';
+            const staffId=['badge','badge360'].includes(kind)&&typeof b.staffId==='string'?b.staffId:'';
+            if(kind==='badge360'){
+                const keys=ichefBadgeKeys360();
+                if(!keys||typeof b.uid!=='string'||!keys.has(b.uid)||!staffId||!(await ichefNfc357StaffList(t)).some(x=>x.id===staffId))ichefNfc357Error(400,'UID provisionné et collaborateur actif requis.');
+                if(await col.countDocuments({tenantID:t,kind:{$in:kinds},revokedAt:null})>=ICHEF_NFC_EQUIPMENT_LIMIT_V359)ichefNfc357Error(409,'Limite pilote atteinte.');
+                try{await col.insertOne({_id:'badge360:'+ichefNfc357Hash(JSON.stringify([t,b.uid])),tenantID:t,kind,label,staffId,counter:0,createdAt:new Date(),revokedAt:null});}
+                catch(e){if(e.code===11000)ichefNfc357Error(409,'Ce badge a déjà été attribué. Ne pas réutiliser un ancien badge.');throw e;}
+                await ichefWriteSecurityEvent({req,tenantID:t,type:'NFC360_BADGE_ISSUE',detail:'Badge cryptographique attribué.'});
+                return res.json({success:true,kind});
+            }
             if(kind==='badge'&&(!staffId||!(await ichefNfc357StaffList(t)).some(x=>x.id===staffId)||!ichefNfc357ValidPin(b.pin)))ichefNfc357Error(400,'Collaborateur actif et PIN distinct de 6 à 12 chiffres non trivial requis.');
-            if(await col.countDocuments({tenantID:t,kind:{$in:['phone','badge','terminal']},revokedAt:null})>=ICHEF_NFC_EQUIPMENT_LIMIT_V359)ichefNfc357Error(409,'Limite pilote atteinte. Révoquez un équipement.');
+            if(await col.countDocuments({tenantID:t,kind:{$in:kinds},revokedAt:null})>=ICHEF_NFC_EQUIPMENT_LIMIT_V359)ichefNfc357Error(409,'Limite pilote atteinte. Révoquez un équipement.');
             const token=ichefNfc357Token(),row={_id:kind+':'+ichefNfc357Hash(token),tenantID:t,kind,label,staffId,createdAt:new Date(),revokedAt:null};
             if(kind==='badge'){row.salt=nodeCrypto.randomBytes(16).toString('hex');row.pinHash=await ichefNfc357Scrypt(b.pin,row.salt);}
             // Enregistrer le nouveau badge avant de révoquer l'ancien. Aucun PIN RH modifié.
@@ -41079,7 +41137,13 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
             return res.json({success:true,kind,token});
         }
         let staffId,deviceId,mode;
-        if(op==='phone'){
+        const hybridMode=await ichefHybridMode360(t);
+        if(op==='oneTouch360'){
+            if(!ichefOneTouchEnabled360(t)||hybridMode==='MOBILE')ichefNfc357Error(403,'ONE TOUCH désactivé.');
+            if(b.token!==undefined||b.pin!==undefined||b.staffId!==undefined)ichefNfc357Error(400,'Preuve cryptographique seule requise.');
+            ({staffId,deviceId}=await ichefVerifyOneTouch360(t,b));mode='BADGE_SDM360';
+        }else if(op==='phone'){
+            if(hybridMode==='BADGE')ichefNfc357Error(403,'Pointage mobile désactivé par RH.');
             if(ichefStaffRejectBrowserV359(req,res))return;
             const a=await ichefLoadActiveStaffSession(req);
             if(!a.ok||a.tenantID!==t||a.claims?.accessChannel!=='STAFF_PWA'||a.claims?.deviceTrusted!==true||!a.claims?.deviceId)ichefNfc357Error(401,'Session STAFF et téléphone activé requis.');
@@ -41232,18 +41296,6 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
