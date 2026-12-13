@@ -11,6 +11,10 @@
 
 
 
+
+
+
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -41148,6 +41152,49 @@ async function ichefTT362ReadInstaller(config){
 let ichefTT362DownloadBusy=false;
 // === fin helpers V362A ===
 
+// === V364 — Centre de distribution privé, pilote TESTENFC uniquement ===
+const ICHEF_TT364_PLATFORMS=Object.freeze({windows:'exe',macIntel:'dmg',macApple:'dmg'});
+const ICHEF_TT364_MAX=64*1024*1024;
+let ichefTT364Busy=false;
+function ichefTT364Config(t,platform){
+    if(t!=='testenfc'||process.env.ICHEF_TIME_TRUST_DIST_V364_ENABLED!=='true'||!Object.hasOwn(ICHEF_TT364_PLATFORMS,platform))return null;
+    try{
+        const registry=JSON.parse(process.env.ICHEF_TIME_TRUST_DIST_V364_RELEASES||'{}');
+        if(!registry||!Object.hasOwn(registry,platform))return null;
+        const c=registry[platform];
+        if(!c||c.releaseApproved!==true||typeof c.version!=='string'||!/^\d{1,4}(?:\.\d{1,4}){0,3}$/.test(c.version)||typeof c.path!=='string'||!path.isAbsolute(c.path)||typeof c.sha256!=='string'||! /^[a-fA-F0-9]{64}$/.test(c.sha256))return null;
+        const name='iCHEF-Time-Trust-'+c.version+'-'+platform+'.'+ICHEF_TT364_PLATFORMS[platform];
+        if(path.basename(c.path)!==name)return null;
+        return {platform,name,version:c.version,file:c.path,sha:c.sha256.toLowerCase()};
+    }catch(_){return null;}
+}
+function ichefTT364Catalog(t){
+    return {protocol:'364',platforms:Object.keys(ICHEF_TT364_PLATFORMS).map(platform=>{
+        const c=ichefTT364Config(t,platform);
+        return c?{platform,configured:true,name:c.name,version:c.version,sha256:c.sha}:{platform,configured:false};
+    })};
+}
+async function ichefTT364Read(c){
+    // Publication manuelle : releaseApproved atteste un contrôle externe de signature,
+    // ce code ne valide pas Authenticode / Developer ID / notarisation.
+    if(!c)ichefNfc357Error(404,'Version non publiée.');
+    const fs=require('node:fs'),fsp=require('node:fs/promises');
+    const file=await fsp.realpath(c.file),root=await fsp.realpath(__dirname),rel=path.relative(root,file);
+    if(!rel||(!rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel))||path.basename(file)!==c.name)ichefNfc357Error(503,'Installateur indisponible.');
+    const handle=await fsp.open(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
+    try{
+        const stat=await handle.stat();
+        if(!stat.isFile()||stat.size<512||stat.size>ICHEF_TT364_MAX)ichefNfc357Error(503,'Installateur indisponible.');
+        const data=Buffer.alloc(stat.size);let offset=0;
+        while(offset<data.length){const {bytesRead}=await handle.read(data,offset,data.length-offset,offset);if(!bytesRead)ichefNfc357Error(503,'Installateur indisponible.');offset+=bytesRead;}
+        const format=c.platform==='windows'?data[0]===0x4d&&data[1]===0x5a:data.subarray(-512,-508).toString('ascii')==='koly';
+        if((await handle.stat()).size!==stat.size||!format||nodeCrypto.createHash('sha256').update(data).digest('hex')!==c.sha)ichefNfc357Error(503,'Intégrité de l’installateur non confirmée.');
+        return data;
+    }finally{await handle.close();}
+}
+// === fin V364 ===
+
+
 app.get('/api/rh/nfc/v357/status',async(req,res)=>{
     res.setHeader('Cache-Control','no-store');
     const t=ichefNfc357Tenant(req),enabled=ichefNfcAllowed362E(t)&&mongoose.connection.readyState===1;
@@ -41169,19 +41216,36 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
         const tenant=await Tenant.findOne({tenantID:t},{tenantID:1,status:1,archivedAt:1,demoExpiration:1,moduleAccess:1}).lean();
         if(!tenant||tenant.archivedAt||String(tenant.status||'').toUpperCase()!=='ACTIF'||!ichefModuleIsEnabled(tenant,'rh.html')||(tenant.demoExpiration&&!(Date.parse(tenant.demoExpiration)>Date.now())))ichefNfc357Error(403,'Accès RH non autorisé.');
         const col=ichefNfc357Col(), multi=ichefMultiEnabled362E(t);
-        if(multi&&!['list','issue','revoke','terminalCheck361B','oneTouch360'].includes(op))ichefNfc357Error(403,'Opération indisponible pour ce pilote.');
-        if(['list','issue','revoke','hybridMode360','download362'].includes(op)){
+        if(multi&&!['list','issue','revoke','terminalCheck361B','oneTouch360','download364'].includes(op))ichefNfc357Error(403,'Opération indisponible pour ce pilote.');
+        if(['list','issue','revoke','hybridMode360','download362','download364'].includes(op)){
             // V359A : le paramétrage RH n'est pas accessible depuis un mobile détecté,
             // même si le pilote brigade est désactivé. La session RH reste indispensable.
             if(ichefMobileUserAgentV358(req))ichefNfc357Error(403,'Configuration NFC réservée à RH sur ordinateur.');
             const a=await ichefLoadRhPlanningManagerSession(req);
             if(!a.ok||a.tenantID!==t||!a.claims?.actorId)ichefNfc357Error(401,'Connexion Direction / RH requise.');
             const hybrid=ichefOneTouchEnabled360(t),kinds=multi?['badge360','terminal360']:['phone','badge','terminal','badge360','terminal360'];
+            if(op==='download364'){
+                if(Object.keys(b).some(k=>!['tenantID','op','platform'].includes(k))||typeof b.platform!=='string')ichefNfc357Error(400,'Requête incorrecte.');
+                const config=ichefTT364Config(t,b.platform);
+                if(!config)ichefNfc357Error(404,'Version non publiée.');
+                if(ichefTT364Busy||ichefTT362DownloadBusy)ichefNfc357Error(429,'Téléchargement en cours. Réessayez plus tard.');
+                ichefTT364Busy=true;
+                try{
+                    const data=await ichefTT364Read(config);
+                    const current=await ichefLoadRhPlanningManagerSession(req),latest=ichefTT364Config(t,b.platform);
+                    if(!current.ok||current.tenantID!==t||current.claims?.actorId!==a.claims.actorId)ichefNfc357Error(401,'Connexion Direction / RH requise.');
+                    if(!latest||latest.sha!==config.sha||latest.file!==config.file||latest.name!==config.name)ichefNfc357Error(409,'Publication modifiée. Actualisez la liste.');
+                    res.setHeader('X-Content-Type-Options','nosniff');
+                    res.setHeader('Content-Type','application/octet-stream');
+                    res.setHeader('Content-Disposition','attachment; filename="'+config.name+'"');
+                    return res.send(data);
+                }finally{ichefTT364Busy=false;}
+            }
             if(op==='download362'){
                 if(Object.keys(b).some(k=>!['tenantID','op'].includes(k)))ichefNfc357Error(400,'Requête incorrecte.');
                 const config=ichefTT362InstallerConfig();
                 if(!config)ichefNfc357Error(404,'Installateur pilote non publié.');
-                if(ichefTT362DownloadBusy)ichefNfc357Error(429,'Téléchargement en cours. Réessayez plus tard.');
+                if(ichefTT362DownloadBusy||ichefTT364Busy)ichefNfc357Error(429,'Téléchargement en cours. Réessayez plus tard.');
                 ichefTT362DownloadBusy=true;
                 try{
                     const data=await ichefTT362ReadInstaller(config);
@@ -41205,7 +41269,7 @@ app.post('/api/rh/nfc/v357',async(req,res)=>{
                 const rows=await col.find({tenantID:t,kind:{$in:kinds},revokedAt:null},{projection:{_id:1,kind:1,label:1,staffId:1,createdAt:1}}).limit(ICHEF_NFC_EQUIPMENT_LIMIT_V359).toArray();
                 const mode=await ichefHybridMode360(t);
                 const keysConfigured=Boolean(ichefBadgeKeys360(t));
-                return res.json({success:true,hybrid,mode,multi362E:multi,windows362:{protocol:'361B',keysConfigured,ready:hybrid&&mode!=='MOBILE'&&keysConfigured,installerConfigured:!multi&&Boolean(ichefTT362InstallerConfig())},rows:rows.map(x=>({id:x._id,kind:x.kind,label:x.label,staffId:x.staffId||'',createdAt:x.createdAt})),staff:await ichefNfc357StaffList(t)});
+                return res.json({success:true,hybrid,mode,multi362E:multi,distribution364:ichefTT364Catalog(t),windows362:{protocol:'361B',keysConfigured,ready:hybrid&&mode!=='MOBILE'&&keysConfigured,installerConfigured:!multi&&Boolean(ichefTT362InstallerConfig())},rows:rows.map(x=>({id:x._id,kind:x.kind,label:x.label,staffId:x.staffId||'',createdAt:x.createdAt})),staff:await ichefNfc357StaffList(t)});
             }
             if(op==='revoke'){
                 if(typeof b.id!=='string'||!/^(phone|badge|terminal|badge360|terminal360):[a-f0-9]{64}$/.test(b.id))ichefNfc357Error(400,'Identifiant invalide.');
@@ -41409,6 +41473,9 @@ console.log('✅ Arrêt propre SIGTERM/SIGINT activé.');
 console.log('==========================================');
 }
 );
+
+
+
 
 
 
