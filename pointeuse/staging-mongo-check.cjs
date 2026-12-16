@@ -94,3 +94,60 @@ async function main() {
   const port = Number(process.env.PORT || 10000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) fail('REFUS_ENVIRONNEMENT');
   // Public endpoint is deliberately generic; does not expose DB metadata or credentials.
+  http.createServer((req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('Content-Type','text/plain; charset=utf-8');
+    if (!['GET','HEAD'].includes(req.method) || !['/','/healthz'].includes(req.url)) {
+      res.statusCode=404; return res.end('Not found');
+    }
+    res.end('iCHEF STAGING ONLY');
+  }).listen(port,'0.0.0.0',()=>console.log('V365I-A HTTP temporaire pret.'));
+}
+async function selfTest() {
+  const assert = require('node:assert/strict');
+  const HOST='fixture.mongodb.net', USER='fixture_user';
+  const fixtureAtlas=fingerprint(USER,HOST);
+  const env = {RENDER:'true', RENDER_SERVICE_NAME:SERVICE, RENDER_EXTERNAL_HOSTNAME:SERVICE+'.onrender.com', RENDER_GIT_BRANCH:BRANCH,
+    MONGO_URI:`mongodb+srv://${USER}:fake%40pass@${HOST}/${DB}?retryWrites=true&w=majority&authSource=admin`};
+  let n=0;
+  const check = (label, fn) => {fn();n++;console.log('OK : '+label);};
+  check('URI test canonique',()=>assert.equal(validate(env,fixtureAtlas),`mongodb+srv://${USER}:fake%40pass@${HOST}/${DB}?authSource=admin&retryWrites=true&w=majority`));
+  for(const [label, patch] of [
+    ['service production refuse',{RENDER_SERVICE_NAME:'tableau-system'}],
+    ['branche main refusee',{RENDER_GIT_BRANCH:'main'}],
+    ['hote Render incorrect refuse',{RENDER_EXTERNAL_HOSTNAME:'other.onrender.com'}],
+    ['URI manquante',{MONGO_URI:''}],
+    ['autre cluster refuse',{MONGO_URI:env.MONGO_URI.replace(HOST,'other.mongodb.net')}],
+    ['autre base refusee',{MONGO_URI:env.MONGO_URI.replace(DB,'production')}],
+    ['autre utilisateur refuse',{MONGO_URI:env.MONGO_URI.replace(USER,'admin')}],
+    ['TLS non securise refuse',{MONGO_URI:env.MONGO_URI+'&tls=false'}],
+    ['option repetee refusee',{MONGO_URI:env.MONGO_URI+'&authSource=admin'}],
+    ['mot de passe placeholder refuse',{MONGO_URI:env.MONGO_URI.replace('fake%40pass','<db_password>')}]
+  ]) check(label,()=>assert.throws(()=>validate({...env,...patch},fixtureAtlas)));
+  const calls=[];
+  class Fake {constructor(uri,opts){calls.push('new');assert.equal(opts.tls,true);assert.equal(opts.tlsAllowInvalidCertificates,false);}
+    async connect(){calls.push('connect');} db(name){assert.equal(name,DB);calls.push('db');return {
+      command:async c=>{assert.deepEqual(c,{ping:1});calls.push('ping');return {ok:1};},
+      listCollections:(filter,opts)=>{assert.deepEqual(filter,{name:'staging_setup'});assert.equal(opts.nameOnly,true);calls.push('metadata');return {toArray:async()=>[{name:'staging_setup'}]};}
+    };} async close(){calls.push('close');}}
+  check('fixture refusee avec configuration Atlas reelle',()=>assert.throws(()=>validate(env)));
+  await probe(env,Fake,fixtureAtlas);
+  check('ping et metadata uniquement, fermeture',()=>assert.deepEqual(calls,['new','connect','db','ping','metadata','close']));
+  await assert.rejects(probe({...env,RENDER_GIT_BRANCH:'main'},class{constructor(){assert.fail('client ne doit pas etre cree');}},fixtureAtlas),e=>e.safeCode==='REFUS_ENVIRONNEMENT');
+  n++; console.log('OK : refus avant connexion');
+  check('aucune fuite du message brut',()=>assert.equal(safeError(new Error(env.MONGO_URI)),'ERREUR_CONNEXION_NON_DETAILLEE'));
+  check('code 8000 non classe sans fausse attribution',()=>assert.equal(safeError({code:8000,message:'other'}),'ERREUR_ATLAS_8000_A_VERIFIER'));
+  check('code 8000 autorisation',()=>assert.equal(safeError({code:8000,message:'not authorized'}),'PERMISSIONS_A_VERIFIER'));
+  check('code 8000 authentification',()=>assert.equal(safeError({code:8000,message:'bad auth : authentication failed'}),'AUTHENTIFICATION_A_VERIFIER'));
+  check('detail sans fuite',()=>assert.equal(safeDetail({code:8000,message:env.MONGO_URI},'CONNEXION'),'PHASE=CONNEXION | CODE=8000 | TYPE=NON_CLASSE'));
+  class Denied extends Fake {async connect(){throw Object.assign(new Error('bad auth'),{code:8000});}}
+  await assert.rejects(probe(env,Denied,fixtureAtlas),e=>e.safeCategory==='AUTHENTIFICATION_A_VERIFIER' && e.safeDiagnostic==='PHASE=CONNEXION | CODE=8000 | TYPE=AUTHENTIFICATION');
+  n++; console.log('OK : phase de connexion');
+  console.log(`${n} controles locaux OK ; pilote MongoDB simule, aucun reseau.`);
+}
+if(require.main===module){
+  (process.argv[2]==='--self-test'?selfTest():main()).catch(e=>{console.error('V365I-A ECHEC : '+(e.safeCategory || safeError(e))); if(e.safeDiagnostic) console.error('V365I-A DIAGNOSTIC : '+e.safeDiagnostic);process.exitCode=1;});
+}
+
+
+
