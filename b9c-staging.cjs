@@ -1,0 +1,401 @@
+"use strict";
+/*
+ * iCHEF TIME TRUST B9C - banc de recette isole.
+ * Nouveau fichier uniquement. Ne pas placer dans main ni demarrer un service existant.
+ * Le code metier original reste inchange sur disque. Un runtime local est construit
+ * a partir des empreintes validees du ZIP B9C. Aucun secret n'est inscrit dans ce fichier.
+ */
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const os = require("node:os");
+const assert = require("node:assert/strict");
+const ROOT = __dirname;
+const ORIGIN = "https://ichef-time-trust-b9c-staging.onrender.com";
+const HOST = new URL(ORIGIN).hostname;
+const DB = "ichef_time_trust_b9c_test";
+const OTHER_DB = "ichef_time_trust_test";
+const USER = "ichef_timetrust_b9c";
+const CLUSTER = "cluster0.edm0hy3.mongodb.net";
+const SHARDS = new Set([0,1,2].map(n => "ac-0s7rpwk-shard-00-0"+n+".edm0hy3.mongodb.net"));
+const COOKIE = "__Host-ichef_b9c_gate";
+const ALLOWED_ENV = new Set(["ICHEF_B9C_STAGE_PASSWORD","ICHEF_B9C_STAGE_GATE_SECRET"]);
+const HASHES = {
+  "Planning-RH-Premium.js": "cb047729908b2dd1d4b1798de4b50fdf709e9ce55aafd8f4ad1f572bb05ff876",
+  "ichef-control-v320.js": "54f3ecd9bbecf870cbe7171c74b9fec74d500fb353bc3c412323b6c884eaa85f",
+  "ichef-staff-192.png": "92da62a3449abb7b2520fd772b5dc76db0bc300196ddcb4494c04f3a87cda364",
+  "ichef-staff-512.png": "9df1990c43f6584e7694f32dd0a876c66980960d676df9779af5846a34b7cafe",
+  "ichef-staff-maskable-512.png": "9df1990c43f6584e7694f32dd0a876c66980960d676df9779af5846a34b7cafe",
+  "ichef-staff.png": "5c07851cfb92552c78ac7bc1c75437d07e027c0ff65cda7716dc4de0d2e40c54",
+  "icheflogo1.png": "b05039480821fd00168e6dc94a21d253513e5213f1a9db7a69a0ec71e3195034",
+  "iichef-continuity-v333.js": "5d7fcb141b3d6be6c6e2932c0ec3f0ea9f9cfd739e085b833bfe7eb0bc90f20e",
+  "logo-ichef.png": "7ca4603066a60cc3c6dc7d7bb92a08c1d7046b396e9c10609baeeca88fad7d25",
+  "package.json": "7b12f6d86dc3028ca1c663375eb348bf3f4a1520c54bfed1e619aea80720f84b",
+  "planning-rh/app.js": "a21eb75c7f758a9e167b8129bd1e72cf6c7770e8acc88a96dc38c35734b22bee",
+  "planning-rh/icon-192.png": "fd57be92ec19502024a0b419e8ca2f0e8fd0e976dcb199445a12d7d8f9d1c238",
+  "planning-rh/icon-512.png": "2f39c2742c696afaa94986836d604b1e898e75596cb21825eeb4850a55b6f18e",
+  "planning-rh/index.html": "e413be414b68d0b047201d3d5ab315842e2dc4f1332a8c1ac65acd75b2dea3e0",
+  "planning-rh/manifest.webmanifest": "f0a7f1d13a3245b653be75c8b2f4e0ae0a46357fc98acd480fc21c98e91e2054",
+  "planning-rh/sw.js": "3d8e6b8ae724ae5c7b132d7e8e32fae48a0c2acb470d6f7d7f0cc3ba3709b0ef",
+  "rh-assets-v264/rh-js-000-000-a90a0465287f.js": "a90a0465287f415e0883eb1b2502be44d96d8ff6a63c757faa3de924b8a88e54",
+  "rh-assets-v264/rh-js-001-001-8ac8f21b3c28.js": "8ac8f21b3c285e4c9f6b1779051107ac470c53cc5bef8b73f6357249a84015e8",
+  "rh-assets-v264/rh-js-002-002-f12e68067ab2.js": "f12e68067ab215178f1becea96065285f12fa87215355fd5dbb668609d4272c6",
+  "rh-assets-v264/rh-js-004-005-8aba199ef937.js": "8aba199ef9372658d3b1f788bec216d2c1627f08d6e71d82fa612e7a0ccbfb7f",
+  "rh-assets-v264/rh-js-007-009-253e1b68a8f6.js": "253e1b68a8f6a2ae3c189527305804d814054eaaed3c284a663a3a294a6cd82d",
+  "rh-assets-v264/rh-js-010-010-c3a323ae8005.js": "c3a323ae8005d65353f401bef3d4b8af19e90207bffb3bb93938d10bb5aa759a",
+  "rh-assets-v264/rh-js-011-025-e94cfa39e99f.js": "e94cfa39e99fc7759ad1b9a1a18d3b2f3648218826af42564b042f764958c814",
+  "rh-assets-v264/rh-js-026-028-ea44becf749a.js": "ea44becf749abc504353bcb029ed1b1c8e821180133fd66773c0f85959ae1276",
+  "rh-assets-v264/rh-js-029-105-d269a6a0ccb9.js": "d269a6a0ccb9a66d95df9db5e160b7b56824323372b0cd7613f040bb3d536e7a",
+  "rh-assets-v264/rh-js-106-107-cc7b08dcefe4.js": "cc7b08dcefe4f52db14e31bd861a0a55559a9157ffbcc6de51a861b6a8430eac",
+  "rh-assets-v264/rh-js-108-153-3793a60aef5c.js": "3793a60aef5c40390877d6dcdd7786a5d277143f693a849e1fb965e2e9777169",
+  "rh-assets-v264/rh-js-154-154-51d8f3fded68.js": "51d8f3fded68050d74bfc56b4a4bb6468ab40a045a0c543765d446cc7e3d9869",
+  "rh-assets-v264/rh-js-155-159-ceb2a5e2a86c.js": "ceb2a5e2a86cc827bc4762757dc26e8cab5d5e1d6cd6550ed027e2adef96257b",
+  "rh-assets-v264/rh-js-160-160-17ccb904c42c.js": "17ccb904c42c223a163a234fffac8406f7a1bb81a8fab49c4e30a9828074c6a1",
+  "rh-assets-v264/rh-js-161-161-aed655f169b4.js": "aed655f169b41763c66b317b39c3aaf874acb7c946360379fcabb7a85c16a38e",
+  "rh-assets-v264/rh-js-162-162-9c1dfdaaebfa.js": "9c1dfdaaebfa7be6a57d6482081ec9bd7372ec0d0bd6be9320108faaf9f77fa3",
+  "rh-assets-v264/rh-js-163-163-358a14fc0b73.js": "358a14fc0b73216e3639d72d14e9ba6cc399f7333c83fe2c7496f3fc8c9d9da7",
+  "rh-assets-v264/rh-js-164-165-7dd91f0c63b5.js": "7dd91f0c63b5fdeabfc8f959d8bc684778426e5053f143b2c65ffb7bc84bd19f",
+  "rh-assets-v264/rh-js-166-166-60a3cf120dcb.js": "60a3cf120dcb7ed7f6412fdf5d08bc0bf2dd81fc2ac58f9fa2f0132cc5555949",
+  "rh-assets-v264/rh-js-167-167-755db9b18ed3.js": "755db9b18ed32265559c6739d5160b726db580ef1c74c0f5c7b9b531fb6074aa",
+  "rh-assets-v264/rh-js-168-168-ae0e464b9e10.js": "ae0e464b9e1006a33fba2a81fd45b58c36d8e95375429e7d20ced2ec7506c88e",
+  "rh-assets-v264/rh-style-01-09-77a9cf169c31.css": "77a9cf169c3109894c7150836288345f3d14ba7303e10ae817c139985e0a0a19",
+  "rh-assets-v264/rh-style-10-10-5fe652635192.css": "5fe652635192c407f4d9c59521fe26e739d0c1fb40f03f9b86203615428ecbcd",
+  "rh-assets-v264/rh-style-11-14-a15ab2fe1fe8.css": "a15ab2fe1fe862b25090868c9a498230c9ffd7b1c9a1dbd822f1bf81d2d6d969",
+  "rh-assets-v264/rh-style-15-15-6003b38cda12.css": "6003b38cda126db4f0baddb1ba6b819c2a63ef7ecb09ef0076676e4caf5bd22a",
+  "rh-assets-v264/rh-style-16-16-5a3044bcfcda.css": "5a3044bcfcdab85655549d4f78425cc80c8081db2a9a04639e72307a8fc2cc6d",
+  "rh-assets-v264/rh-style-17-17-8fcc6987806b.css": "8fcc6987806b014ffd55950a3669ad0f905634f41589fd07bcb0e55287e0acd3",
+  "rh-assets-v264/rh-style-18-18-7766e94cd4bc.css": "7766e94cd4bc4f347e7c57f4b72e4f3dd260043f7612d083588c5e60fa1f8f62",
+  "rh-assets-v264/rh-style-19-19-0fc2eef088b4.css": "0fc2eef088b4acebe7d2da83b0246d9ced45c65b13e7c449a6c32fc51b59422e",
+  "rh-assets-v264/rh-style-20-20-a9c33eeb4cbc.css": "a9c33eeb4cbcf88b812d572e525f08ab7370a2dd7d044821de6619529b601b64",
+  "rh-assets-v264/rh-style-21-22-6d7e9a4560a7.css": "6d7e9a4560a79ce5c0ba2f847edc9e916d75c64b1a44c4bbfe9f0d9e33fcca3a",
+  "rh-assets-v264/rh-style-23-23-b81673ec7fe4.css": "b81673ec7fe4cb178511e09bc8707bf306cf3970d06473e1ef2e90329a50b2b5",
+  "rh-core.js": "ed7813337ea9a31c957a21a22fc99e3b6b61229819a5f8031eff8de6bf359e75",
+  "rh-modules.js": "b6eaeee7174e12001cd97de117b0230335a86eb5ec1f5dae07021f2963521da4",
+  "rh-payroll.js": "ee5e3432a5fe5676272899c97d1ad85bd51c66b82943224d873bdd7c0fe2e00b",
+  "rh-premium-bridge.js": "1c949578a99275749fc6f5eec2f7eca67dd9ff77d0e064025f1a3499cbdb5402",
+  "rh.css": "f75533fcc6fc1d3ea0a3dcfba58da5b3ea3006998d918b94d91d99f2d8ebc612",
+  "rh.html": "dc2a2caccefb2ba19b49b1eb9f30dfb5011f13a45d1895705a5b87a4cd10ee2f",
+  "server.js": "4fa0903bdba9d2cf31a1958152b2517eb0fe122e0c7f08f35c66edada613166e",
+  "staff/installer-staff.html": "19910d6f860cd941559376e84ed82de88b6ea94b966c01ac1b766c51a1b8be8d",
+  "staff/manifest-staff.json": "25020d0cdd7a1906f99548c6a9262b012d0d8a7d6776a7a858d0feb2c1cc09a9",
+  "staff/portail-staff.html": "7ea562e1138ad7682750eec5e6dcfdd4fcb75400036fd5dfcef164c3626cd836",
+  "staff/sw-staff.js": "e2a75cc2dc82a5bbba61e3bf552196ea23e61e0ab06c2a590246d1f94ab25f36",
+  "sw-rh.js": "61c74aee5b896fffa7be34d5df18e536825391232af832237428cb5ccc667478"
+};
+// Legacy file with .js extension contains HTML and is not referenced by RH/Staff.
+const EXCLUDED = new Set(["package.json","Planning-RH-Premium.js"]);
+const FILES = new Set(Object.keys(HASHES).filter(p => p!=="server.js"&&!EXCLUDED.has(p)));
+const sha = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+function must(ok, message) { if (!ok) { const e=new Error(message);e.b9cSafeMessage=message;throw e; } }
+function same(a,b) { const aa=Buffer.from(String(a)); const bb=Buffer.from(String(b)); return aa.length===bb.length&&crypto.timingSafeEqual(aa,bb); }
+function verifySource(root) {
+  for (const [file,expected] of Object.entries(HASHES)) {
+    const p=path.join(root,file);
+    must(fs.lstatSync(p).isFile(),"Source manquante ou non ordinaire: "+file);
+    must(sha(fs.readFileSync(p))===expected,"Source B9C differente: "+file);
+  }
+}
+function replaceOnce(s,from,to,label){
+  must(s.split(from).length===2,"Ancre B9C inattendue: "+label);
+  return s.replace(from,to);
+}
+const PROD_URL=/https?:\/\/(?:tableau-system\.onrender\.com|(?:os\.|staff\.|www\.)?ichef\.ch)(?![a-z0-9.-])/gi;
+const PROD_HOST=/(['"])(?:tableau-system\.onrender\.com|(?:os\.|staff\.|www\.)?ichef\.ch)\1/gi;
+const PROD_SOCKET=/wss?:\/\/(?:tableau-system\.onrender\.com|(?:os\.|staff\.|www\.)?ichef\.ch)(?![a-z0-9.-])/gi;
+function rewrite(text) {
+  return text.replace(PROD_URL,ORIGIN).replace(PROD_SOCKET,"wss://"+HOST)
+    .replace(PROD_HOST,(_,q)=>q+HOST+q)
+    .replace(/https:\/\/cdn\.socket\.io\/4\.7\.2\/socket\.io\.min\.js/g,"/socket.io/socket.io.js")
+    ;
+}
+const NETWORK_ONLY_SW = `"use strict";\n// B9C: aucun cache, aucune notification systeme, aucun mode hors ligne.\nself.addEventListener("install", e=>e.waitUntil(self.skipWaiting()));\nself.addEventListener("activate", e=>e.waitUntil(self.clients.claim()));\nself.addEventListener("fetch", e=>{if(new URL(e.request.url).origin===self.location.origin)e.respondWith(fetch(e.request,{cache:"no-store"}));});\n`;
+function transform(rel,bytes) {
+  if (!/\.(?:html|js|json|css|webmanifest)$/i.test(rel)) return bytes;
+  let s=rewrite(bytes.toString("utf8"));
+  if (rel==="server.js") {
+    // Exact anchors on the verified original source. Both Express and Engine.IO are gated.
+    const newline=s.includes("\r\n")?"\r\n":"\n";
+    s=s.replace(/\r\n/g,"\n");
+    s=replaceOnce(s,"const server = http.createServer(app);","const server = http.createServer(app);\nconst __b9cStage = require('../b9c-staging.cjs').runtime;\nif (!__b9cStage) throw new Error('B9C GUARD REQUIRED');\napp.use(__b9cStage.middleware);","HTTP");
+    const start=s.indexOf("function ichefCorsOriginAllowed(origin) {");
+    const end=s.indexOf("const corsOptions = {",start);
+    must(start>=0&&end>start,"Ancre CORS introuvable");
+    s=s.slice(0,start)+"function ichefCorsOriginAllowed(origin) { return !origin || origin === "+JSON.stringify(ORIGIN)+"; }\n"+s.slice(end);
+    s=replaceOnce(s,"const io = new Server(server, {","const io = new Server(server, {\nallowRequest: __b9cStage.allowSocketRequest,","Socket.IO");
+    s=replaceOnce(s,"io.engine.on('connection_error',","io.engine.use(__b9cStage.engineMiddleware);\nio.use(__b9cStage.socketTenantMiddleware);\nio.engine.on('connection_error',","Engine.IO");
+    s=replaceOnce(s,"skipMiddlewares: true","skipMiddlewares: false","recovery");
+    // Prevent any Mongoose DB-name fallback: the URI is built by the runtime.
+    s=replaceOnce(s,"await mongoose.connect(\nmongoURI,\n{","await mongoose.connect(\nmongoURI,\n{\ndbName: "+JSON.stringify(DB)+",\ntls: true,","MongoDB");
+    s=replaceOnce(s,"app.use(express.urlencoded({ extended: true, limit: ICHEF_HTTP_BODY_LIMIT }));","app.use(express.urlencoded({ extended: true, limit: ICHEF_HTTP_BODY_LIMIT }));\napp.use(__b9cStage.tenantMiddleware);","tenant");
+    return Buffer.from(s.replace(/\n/g,newline));
+  }
+  if (["staff/sw-staff.js","sw-rh.js","planning-rh/sw.js"].includes(rel)) return Buffer.from(NETWORK_ONLY_SW);
+  if (rel==="staff/manifest-staff.json"||rel==="planning-rh/manifest.webmanifest"){
+    const m=JSON.parse(s);m.id=rel.startsWith("staff")?"/staff/b9c-staging":"/planning-rh/b9c-staging";m.name=rel.startsWith("staff")?"iCHEF Staff B9C TEST":"iCHEF Planning B9C TEST";m.short_name="iCHEF B9C TEST";m.description="Recette privee - donnees fictives";return Buffer.from(JSON.stringify(m,null,2));
+  }
+  if (rel==="rh.html"||rel==="staff/portail-staff.html") {
+    // Keep visual workflow, visibly identify staging; never redirect to original production.
+    s=s.replace(/<body\b([^>]*)>/i,(_,attrs)=>'<body'+attrs+'><div style="position:fixed;z-index:2147483647;top:0;right:0;background:#f9c74f;color:#151515;padding:3px 8px;font:700 11px system-ui;pointer-events:none">B9C TEST - DONNEES FICTIVES</div>');
+  }
+  return Buffer.from(s);
+}
+function buildRuntime(root, dest){
+  verifySource(root);
+  for (const file of Object.keys(HASHES)) {
+    if (EXCLUDED.has(file)) continue;
+    const target=path.join(dest,file);
+    fs.mkdirSync(path.dirname(target),{recursive:true});
+    const result=transform(file,fs.readFileSync(path.join(root,file)));
+    fs.writeFileSync(target,result,{flag:"wx"});
+  }
+}
+function checkEnv(env){
+  must(env.RENDER_EXTERNAL_URL===ORIGIN,"URL Render B9C inattendue (service neuf uniquement)");
+  for(const [k,v] of Object.entries(env)){
+    if(!v||ALLOWED_ENV.has(k))continue;
+    must(!/^(?:ICHEF_|MONGO_|EMAIL_|GMAIL_|SMTP_|TWILIO_|STRIPE_|GEMINI_|MASTER_KEY$|ADMIN_PASS$|FRONTEND_URL$|PUBLIC_BASE_URL$)/.test(k),"Variable legacy interdite: "+k);
+  }
+  const password=env.ICHEF_B9C_STAGE_PASSWORD;
+  const gate=env.ICHEF_B9C_STAGE_GATE_SECRET;
+  must(typeof password==="string"&&password.length>=16,"Mot de passe B9C absent ou trop court");
+  must(typeof gate==="string"&&gate.length>=32,"Secret prive d'acces absent ou trop court");
+  must(!same(password,gate),"Secrets B9C et acces doivent etre differents");
+  const port=Number(env.PORT||10000);
+  must(Number.isInteger(port)&&port>0&&port<65536,"Port invalide");
+  return {password,gate,port};
+}
+function mongoUri(password) {
+  return "mongodb+srv://"+USER+":"+encodeURIComponent(password)+"@"+CLUSTER+"/"+DB+"?authSource=admin&tls=true";
+}
+function derived(gate,label) { return crypto.createHmac("sha256",gate).update("ichef-b9c-stage:"+label).digest("hex"); }
+function setupEnv(config) {
+  // No production env group, credentials or integration keys accepted.
+  const e=process.env;
+  e.MONGO_URI=mongoUri(config.password);
+  e.PORT=String(config.port);
+  for (const name of ["ICHEF_PUBLIC_API_URL","ICHEF_PUBLIC_OS_URL","ICHEF_FRONTEND_URL","FRONTEND_URL","PUBLIC_BASE_URL","ICHEF_INSPECTION_PUBLIC_ORIGIN","ICHEF_ALLOWED_ORIGINS"]) e[name]=ORIGIN;
+  for (const name of ["ICHEF_SESSION_SECRET","ICHEF_SECURITY_HASH_SALT","ICHEF_PDF_SECRET","ICHEF_SUPERADMIN_MODULE_SECRET","MASTER_KEY","ADMIN_PASS"]) e[name]=derived(config.gate,name);
+  for (const name of ["ICHEF_STAFF_IDENTITY_STRICT","ICHEF_STAFF_ACTIVATION_REQUIRED","ICHEF_STAFF_ACTIVATION_WHATSAPP_REQUIRED","ICHEF_STAFF_PWA_REQUIRED","ICHEF_STAFF_HISTORY_V365I_B9C"]) e[name]="true";
+  for (const name of ["ICHEF_STAFF_NOTIFICATIONS_ENABLED","ICHEF_HACCP_V224_ENABLED","ICHEF_NFC_V357_PILOT","ICHEF_NFC_SDM_V359D","ICHEF_ONE_TOUCH_V360","ICHEF_ONE_TOUCH_MULTI_V362E","ICHEF_V355B_PILOT","ICHEF_V358_BRIGADE_PILOT","ICHEF_TIME_TRUST_DIST_V364_ENABLED","ICHEF_TIME_TRUST_INSTALLER_V362_ENABLED","ICHEF_TIME_TRUST_RH_UPDATE_V365F"]) e[name]="false";
+  e.ICHEF_DEMO_MASTER_TENANT_ID="__b9c_no_demo_master__";
+}
+function safeRequestPath(url) {
+  const raw=String(url||"").split("?")[0];
+  if (!/^\/[A-Za-z0-9._/-]*$/.test(raw)||raw.includes("//")||raw.split("/").some(v=>v==="."||v==="..")) return null;
+  return raw;
+}
+function allowedRoute(method,p){
+  if(["GET","HEAD"].includes(method)&&FILES.has(p.slice(1)))return true;
+  if (["GET","HEAD"].includes(method)&&p==="/manifest-staff.json")return true;
+  if(!["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"].includes(method))return false;
+  // No master/admin, payments, webhook, messaging outside Staff, AI or public business endpoints.
+  if(p==="/get-current-state")return method==="GET";
+  if(p==="/api/module-access/check"||p==="/api/verify-pin"||p==="/verify-pin")return ["GET","POST"].includes(method);
+  if(p==="/api/ichef/control/v320"||p==="/api/ichef/control/v320/events")return ["GET","POST"].includes(method);
+  if(/^\/api\/(staff|rh)\//.test(p)){
+    // Activation/reset delivery, video, notifications, physical NFC and financial flows not tested here.
+    if(/\/(?:email|whatsapp|activation|pin-reset|notifications|video|nfc|payroll|salary|payments?)(?:\/|$)/i.test(p))return false;
+    return true;
+  }
+  return false;
+}
+function protectedHeaders(res){
+  const csp="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss://"+HOST+"; object-src 'none'; frame-src 'self' blob:; worker-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+  const set=res.setHeader.bind(res);
+  const forced={"content-security-policy":csp,"cache-control":"no-store, private","referrer-policy":"no-referrer","x-content-type-options":"nosniff","x-frame-options":"DENY"};
+  res.setHeader=function(k,v){const n=String(k).toLowerCase();return set(k,Object.hasOwn(forced,n)?forced[n]:v);};
+  for(const [k,v] of Object.entries(forced))set(k,v);
+}
+function isTestTenant(v){return typeof v==="string"&&v.trim().toLowerCase()==="testenfc";}
+function tenantOk(value){
+  if(!value||typeof value!=="object")return true;
+  return Object.entries(value).every(([k,v])=>!["tenantid","tenant_id"].includes(k.toLowerCase())||isTestTenant(v));
+}
+function makeGate(gate,ready){
+  const key=derived(gate,"cookie");
+  let attempts=[];
+  function sign(v){return crypto.createHmac("sha256",key).update(v).digest("base64url");}
+  function newCookie(now=Date.now()){const data=String(now+8*3600000)+"."+crypto.randomBytes(18).toString("base64url");return data+"."+sign(data);}
+  function cookieOk(req,now=Date.now()){
+    const raw=String(req.headers.cookie||"");
+    const item=raw.split(";").map(x=>x.trim()).find(x=>x.startsWith(COOKIE+"="));
+    if(!item)return false;
+    const v=item.slice(COOKIE.length+1), parts=v.split(".");
+    if(parts.length!==3||!/^\d{13}$/.test(parts[0])||!(/^[\w-]{24}$/.test(parts[1]))||!(/^[\w-]{43}$/.test(parts[2])))return false;
+    return Number(parts[0])>now&&Number(parts[0])<=now+8*3600000&&same(parts[2],sign(parts[0]+"."+parts[1]));
+  }
+  function sameOrigin(req,write=false){
+    const origin=req.headers.origin;
+    const site=req.headers["sec-fetch-site"];
+    if(site&&site!=="same-origin"&&site!=="none")return false;
+    if(origin!==undefined&&origin!==ORIGIN)return false;
+    return !write||origin===ORIGIN;
+  }
+  function stripCookie(req) {
+    if(req.headers.cookie)req.headers.cookie=String(req.headers.cookie).split(";").filter(x=>!x.trim().startsWith(COOKIE+"=")).join(";");
+  }
+  const send=(res,status,msg,type="text/plain; charset=utf-8")=>{res.statusCode=status;res.setHeader("Content-Type",type);res.end(msg);};
+  const page=(res,status=200,notice="")=>send(res,status,'<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>iCHEF B9C TEST prive</title><body style="font:16px system-ui;background:#101820;color:#fff;max-width:560px;margin:12vh auto;padding:24px"><h1>iCHEF TIME TRUST - B9C TEST</h1><p>Recette privee. Donnees fictives uniquement.</p><form method="post" action="/__b9c/login"><label>Secret d\'acces au banc <input type="password" name="gate" required autocomplete="current-password"></label><button>Entrer</button></form><p>'+notice+'</p></body></html>',"text/html; charset=utf-8");
+  function middleware(req,res,next){
+    protectedHeaders(res);
+    const p=safeRequestPath(req.url);
+    if(!p)return send(res,404,"Not found");
+    if(req.method==="GET"&&p==="/__b9c/health")return send(res,ready()?200:503,ready()?"B9C READY":"B9C NOT READY");
+    if(req.method==="GET"&&p==="/__b9c/login")return page(res);
+    if(req.method==="POST"&&p==="/__b9c/login"){
+      if(!sameOrigin(req,true)||!String(req.headers["content-type"]||"").startsWith("application/x-www-form-urlencoded"))return send(res,403,"Forbidden");
+      const now=Date.now();attempts=attempts.filter(t=>now-t<600000);
+      if(attempts.length>=20)return send(res,429,"Reessayer plus tard");
+      attempts.push(now);
+      let body="",over=false;
+      req.on("data",chunk=>{if(over)return;body+=chunk.toString();if(Buffer.byteLength(body)>2048){over=true;send(res,413,"Too large");req.destroy();}});
+      req.on("end",()=>{if(over)return;const value=new URLSearchParams(body).get("gate")||"";if(!same(value,gate))return page(res,403,"Acces refuse.");res.setHeader("Set-Cookie",COOKIE+"="+newCookie()+"; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800");res.statusCode=303;res.setHeader("Location","/");res.end();});
+      return;
+    }
+    if(!cookieOk(req)||!sameOrigin(req,!["GET","HEAD","OPTIONS"].includes(req.method))){
+      if(req.method==="GET"&&(p==="/"||p.endsWith(".html"))){res.statusCode=303;res.setHeader("Location","/__b9c/login");return res.end();}
+      return send(res,403,"B9C access required");
+    }
+    if(!ready())return send(res,503,"B9C database not ready");
+    if(p==="/"){
+      return send(res,200,'<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Recette B9C</title><body style="font:16px system-ui;background:#101820;color:#fff;max-width:650px;margin:10vh auto;padding:24px"><h1>iCHEF B9C - TEST PRIVE</h1><p>Base isolee. Aucun compte ou document reel.</p><p><a style="color:#c7e9ff" href="/staff/portail-staff.html?tenantID=testenfc">Portail collaborateur</a></p><p><a style="color:#c7e9ff" href="/rh.html?tenantID=testenfc">RH / Direction</a></p><p>Les comptes fictifs seront configures lors de la recette suivante. Les integrations externes et livraisons de codes sont bloquees.</p><form method="post" action="/__b9c/logout"><button>Fermer le banc</button></form></body></html>',"text/html; charset=utf-8");
+    }
+    if(req.method==="POST"&&p==="/__b9c/logout"){
+      res.setHeader("Set-Cookie",COOKIE+"=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");res.statusCode=303;res.setHeader("Location","/__b9c/login");return res.end();
+    }
+    if(!allowedRoute(req.method,p))return send(res,404,"Hors perimetre B9C");
+    const u=new URL(req.url,ORIGIN);
+    if([...u.searchParams].some(([k,v])=>["tenantid","tenant_id"].includes(k.toLowerCase())&&!isTestTenant(v))||(req.headers["x-ichef-tenant"]&&!isTestTenant(req.headers["x-ichef-tenant"])))return send(res,403,"Tenant de recette uniquement");
+    stripCookie(req);next();
+  }
+  function allowSocketRequest(req,callback){callback(null,Boolean(cookieOk(req)&&sameOrigin(req)&&ready()));}
+  function engineMiddleware(req,res,next){
+    if(!cookieOk(req)||!sameOrigin(req)||!ready())return next(new Error("B9C access required"));
+    next();
+  }
+  function tenantMiddleware(req,res,next){
+    if(!tenantOk(req.body)||!tenantOk(req.query))return send(res,403,"Tenant de recette uniquement");
+    next();
+  }
+  function socketTenantMiddleware(socket,next){
+    if(!tenantOk(socket.handshake?.auth)||!tenantOk(socket.handshake?.query))return next(new Error("Tenant de recette uniquement"));
+    socket.use((packet,done)=>packet.slice(1).every(tenantOk)?done():done(new Error("Tenant de recette uniquement")));
+    next();
+  }
+  return {middleware,allowSocketRequest,engineMiddleware,tenantMiddleware,socketTenantMiddleware,newCookie,cookieOk};
+}
+// Application-level defense in depth: no external TCP, HTTP, UDP, fetch or child processes.
+// MongoDB can use only the three known Atlas shard hostnames on 27017.
+function socketTarget(args) {
+  let a=args[0];
+  if(Array.isArray(a))a=a[0];
+  if(a&&typeof a==="object")return {host:String(a.host||"").toLowerCase(),port:Number(a.port),path:a.path};
+  if(typeof a==="number"&&typeof args[1]==="string")return {host:args[1].toLowerCase(),port:a};
+  return {};
+}
+function allowedSocket(args){const t=socketTarget(args);return !t.path&&t.port===27017&&SHARDS.has(t.host);}
+function installEgressGuard(){
+  const blocked=()=>{const e=new Error("B9C EXTERNAL INTEGRATION BLOCKED");e.code="B9C_EGRESS_BLOCKED";throw e;};
+  const net=require("node:net"), old=net.Socket.prototype.connect;
+  net.Socket.prototype.connect=function(...args){if(!allowedSocket(args))return blocked();return old.apply(this,args);};
+  for(const mod of ["node:http","node:https"]){const m=require(mod);m.request=blocked;m.get=blocked;}
+  const cp=require("node:child_process");for(const v of ["exec","execFile","execSync","execFileSync","spawn","spawnSync","fork"])cp[v]=blocked;
+  require("node:dgram").createSocket=blocked;
+  globalThis.fetch=async()=>blocked();
+}
+function deniedRead(e,name){
+  const msg=String(e.errmsg||e.message||"");const a="user is not allowed to do action [find] on ["+OTHER_DB+"."+name;
+  return e.code===13||(e.code===8000&&e.codeName==="AtlasError"&&(msg===a||msg===a+"]"));
+}
+async function preflight(mongoose,uri) {
+  const srv=await require("node:dns").promises.resolveSrv("_mongodb._tcp."+CLUSTER);
+  must(srv.length===3&&new Set(srv.map(x=>x.name.toLowerCase())).size===3&&srv.every(x=>x.port===27017&&SHARDS.has(x.name.toLowerCase())),"Atlas SRV inattendu");
+  const c=new mongoose.mongo.MongoClient(uri,{tls:true,serverSelectionTimeoutMS:20000});
+  const name="__b9c_preflight_"+crypto.randomUUID().replaceAll("-","");
+  try{
+    await c.connect();
+    await c.db(DB).collection(name).findOne({_id:name});
+    let denied=false;
+    try{await c.db(OTHER_DB).collection(name).findOne({_id:name});}catch(e){if(!deniedRead(e,name))throw e;denied=true;}
+    must(denied,"Isolation B9B non confirmee");
+    console.log("B9C PREFLIGHT ATLAS OK - lecture B9C, lecture B9B refusee");
+  }finally{await c.close();}
+}
+async function main(){
+  const cfg=checkEnv(process.env);
+  verifySource(ROOT);
+  const dest=fs.mkdtempSync(path.join(ROOT,".b9c-runtime-"));
+  buildRuntime(ROOT,dest);
+  setupEnv(cfg);
+  installEgressGuard();
+  // Load actual dependency only after egress restrictions.
+  const mongoose=require("mongoose");
+  await preflight(mongoose,process.env.MONGO_URI);
+  module.exports.runtime=makeGate(cfg.gate,()=>mongoose.connection.readyState===1&&mongoose.connection.name===DB);
+  require(path.join(dest,"server.js"));
+}
+function selftest(){
+  const root=process.argv[3]?path.resolve(process.argv[3]):ROOT;
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"b9c-runtime-test-"));
+  let n=0;function test(label,f){f();n++;console.log("OK",label);}
+  try{
+    test("60 empreintes sources",()=>verifySource(root));
+    test("copie isolee",()=>buildRuntime(root,tmp));
+    test("sources originales inchangées",()=>verifySource(root));
+    test("aucune URL de production dans la copie active",()=>{
+      for(const file of Object.keys(HASHES).filter(x=>!EXCLUDED.has(x)&&/\.(?:html|js|json|css|webmanifest)$/.test(x))){
+        const s=fs.readFileSync(path.join(tmp,file),"utf8");
+        assert(!/https?:\/\/(?:tableau-system\.onrender\.com|(?:os\.|staff\.|www\.)?ichef\.ch)(?![a-z0-9.-])/i.test(s),file);
+      }
+    });
+    test("syntaxe serveur original transforme",()=>{const out=require("node:child_process").spawnSync(process.execPath,["--check",path.join(tmp,"server.js")],{encoding:"utf8"});assert.equal(out.status,0,out.stderr);});
+    test("variables legacy refusees",()=>assert.throws(()=>checkEnv({RENDER_EXTERNAL_URL:ORIGIN,ICHEF_B9C_STAGE_PASSWORD:"test-only-123456789",ICHEF_B9C_STAGE_GATE_SECRET:"test-only-012345678901234567890123456789",MONGO_URI:"prohibited"})));
+    test("adresse service non-probe",()=>assert.throws(()=>checkEnv({RENDER_EXTERNAL_URL:"https://tableau-system.onrender.com"})));
+    test("mot de passe encode et DB fixe",()=>{const u=mongoUri("fake!@/#?password");assert(u.includes("fake!%40%2F%23%3Fpassword@"+CLUSTER+"/"+DB));});
+    test("chemins et endpoints sensibles bloques",()=>{for(const p of ["/server.js","/database.json","/package.json","/api/master/clients/create","/api/staff/activation/email/request","/api/rh/nfc/v357","/api/staff/notifications/v308/config","/api/payments/config/read"])assert(!allowedRoute("GET",p),p);for(const p of ["/../server.js","/%2e%2e/server.js","//server.js"])assert.equal(safeRequestPath(p),null);});
+    test("historique et RH accessibles apres garde",()=>{assert(allowedRoute("GET","/api/staff/personal-history/v365i-b9c"));assert(allowedRoute("GET","/rh.html"));assert(allowedRoute("GET","/staff/portail-staff.html"));});
+    const gate=makeGate("fake-secret-for-local-test-0123456789",()=>true);
+    test("cookie signe, absent, modifie et expire",()=>{const v=gate.newCookie();const req=(x)=>({headers:{cookie:COOKIE+"="+x}});assert(gate.cookieOk(req(v)));assert(!gate.cookieOk({headers:{}}));assert(!gate.cookieOk(req(v+"x")));assert(!gate.cookieOk(req(gate.newCookie(Date.now()-9*3600000))));});
+    function mockHttp(method,url,headers,body,handler=gate.middleware) {
+      const EventEmitter=require("node:events");
+      const req=Object.assign(new EventEmitter(),{method,url,headers:{...headers},destroy(){}});
+      const res={statusCode:200,headers:{},body:"",setHeader(k,v){this.headers[k.toLowerCase()]=v;},end(v=""){this.body=String(v);this.ended=true;}};
+      let next=false;
+      handler(req,res,()=>next=true);
+      if(body!==undefined){req.emit("data",Buffer.from(body));req.emit("end");}
+      return {req,res,next};
+    }
+    test("HTTP garde, API interdite, tenant et origine",()=>{
+      const v=gate.newCookie(), headers={cookie:COOKIE+"="+v};
+      assert.equal(mockHttp("GET","/rh.html",{}).res.statusCode,303);
+      assert.equal(mockHttp("GET","/api/staff/personal-history/v365i-b9c",{}).res.statusCode,403);
+      assert.equal(mockHttp("GET","/api/master/clients/create",headers).res.statusCode,404);
+      assert.equal(mockHttp("GET","/rh.html?tenantID=autre",headers).res.statusCode,403);
+      assert.equal(mockHttp("GET","/api/staff/personal-history/v365i-b9c",headers).next,true);
+      assert.equal(mockHttp("POST","/api/staff/login",{...headers,origin:"https://tableau-system.onrender.com"}).res.statusCode,403);
+      assert.equal(mockHttp("POST","/api/staff/login",{...headers,origin:ORIGIN}).next,true);
+      assert(!mockHttp("GET","/rh.html",headers).req.headers.cookie.includes(COOKIE));
+      assert.equal(mockHttp("GET","/__b9c/health",{}).res.body,"B9C READY");
+    });
+    test("login du banc, cookie securise, secret non retourne",()=>{
+      const login={"origin":ORIGIN,"content-type":"application/x-www-form-urlencoded"};
+      const secret="fake-secret-for-local-test-0123456789";
+      const r=mockHttp("POST","/__b9c/login",login,"gate="+encodeURIComponent(secret)).res;
+      assert.equal(r.statusCode,303);assert(r.headers["set-cookie"].includes("Secure; HttpOnly; SameSite=Strict"));
+      assert(!r.headers["set-cookie"].includes(secret));assert(!r.body.includes(secret));
+      assert.equal(mockHttp("POST","/__b9c/login",login,"gate=mauvais").res.statusCode,403);
+      assert.equal(mockHttp("POST","/__b9c/login",{...login,origin:"https://other.invalid"},"gate="+secret).res.statusCode,403);
+    });
+    test("tenant JSON bloque sans modifier auth metier",()=>{const req={body:{tenantID:"autre"},query:{}};let code;const res={setHeader(){},end(){code=this.statusCode}};gate.tenantMiddleware(req,res,()=>{throw Error("bypass")});assert.equal(code,403);assert(tenantOk({tenantID:"testenfc"}));assert(tenantOk({tenantID:"TESTENFC"}));assert(!tenantOk({tenantID:["testenfc","autre"]}));});
+    test("Socket.IO exige le cookie et une origine valide",()=>{const v=gate.newCookie();let x;gate.allowSocketRequest({headers:{}},(_,a)=>x=a);assert.equal(x,false);gate.allowSocketRequest({headers:{cookie:COOKIE+"="+v,origin:ORIGIN}},(_,a)=>x=a);assert.equal(x,true);gate.allowSocketRequest({headers:{cookie:COOKIE+"="+v,origin:"https://tableau-system.onrender.com"}},(_,a)=>x=a);assert.equal(x,false);});
+    test("egress port et hote exacts",()=>{assert(allowedSocket([{host:[...SHARDS][0],port:27017}]));assert(allowedSocket([[{host:[...SHARDS][1],port:27017}]]));assert(!allowedSocket([{host:"api.stripe.com",port:443}]));assert(!allowedSocket([{host:[...SHARDS][0],port:443}]));assert(!allowedSocket([{host:"127.0.0.1",port:27017}]));});
+    test("Atlas 8000 non generique",()=>{const name="__test";assert(deniedRead({code:13},name));assert(deniedRead({code:8000,codeName:"AtlasError",errmsg:"user is not allowed to do action [find] on ["+OTHER_DB+"."+name+"]"},name));assert(!deniedRead({code:8000,codeName:"AtlasError",errmsg:"other error"},name));});
+    test("service workers sans caches ni push",()=>{for(const file of ["staff/sw-staff.js","sw-rh.js","planning-rh/sw.js"]){const s=fs.readFileSync(path.join(tmp,file),"utf8");assert(!s.includes("caches."));assert(!s.includes("showNotification"));assert(s.includes('cache:"no-store"'));}});
+    console.log("B9C STAGING SELF-TEST OK : "+n+" controles hors ligne; pas de connexion Atlas ni demarrage iCHEF.");
+  }finally{fs.rmSync(tmp,{recursive:true,force:true});}
+}
+module.exports={runtime:null};
+if(require.main===module){
+  if(process.argv[2]==="--self-test")selftest();
+  else main().catch(e=>{console.error("B9C START REFUSED:",e.b9cSafeMessage||e.name,e.code||"");process.exit(1);});
+}
