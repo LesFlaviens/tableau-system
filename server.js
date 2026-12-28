@@ -20016,7 +20016,7 @@ Buffer.from(body, 'base64url').toString('utf8')
 const now = Math.floor(Date.now() / 1000);
 if (
 !claims ||
-Number(claims.exp || 0) <= now
+(!Number.isFinite(Number(claims.exp)) || Number(claims.exp || 0) <= now)
 ) return null;
 if (
 expected.tenantID &&
@@ -22951,6 +22951,12 @@ async function ichefLoadActiveStaffSession(req) {
                 ?.STAFF_ACCESS
         );
 
+    // V365I-B9C — un accès explicitement suspendu ne peut pas être réactivé par l'annuaire.
+    const matchingAccess=staffAccess.filter(item=>String(item?.id??'')===String(auth.claims.staffId));
+    const matchingDirectory=ichefStaffPortalArray(state?.activeOrders?.DIRECTORY_MASTER).filter(item=>String(item?.id??item?.staffId??item?.employeeId??item?.rhId??item?.matricule??'')===String(auth.claims.staffId));
+    if(matchingAccess.length>1||matchingAccess.some(item=>item?.active===false)||matchingDirectory.length>1||matchingDirectory.some(item=>item?.active===false)) {
+        return {ok:false,tenantID:auth.tenantID,claims:auth.claims,error:'Accès collaborateur suspendu ou ambigu.'};
+    }
     let staff =
         staffAccess.find(item =>
             item?.active !== false &&
@@ -28085,64 +28091,15 @@ function ichefStaffRhStatusLabel(value) {
 }
 
 function ichefStaffRhFindDirectoryMember(activeOrders = {}, staff = {}) {
-    const directory = ichefStaffPortalArray(activeOrders.DIRECTORY_MASTER);
-    if (!directory.length) return null;
-
-    const ids = [
-        staff?.id,
-        staff?.staffId,
-        staff?.employeeId,
-        staff?.rhId,
-        staff?.matricule
-    ]
-    .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
-    .map(ichefStaffRhNormalizeIdentity);
-
-    const pin = String(staff?.pin || '').trim();
-
-    return directory.find(member => {
-        if (!member || member.active === false) return false;
-
-        const memberIds = [
-            member?.id,
-            member?.staffId,
-            member?.employeeId,
-            member?.rhId,
-            member?.matricule,
-            member?.payrollEmployeeNo,
-            member?.employeeNo,
-            member?.employeeNumber,
-            member?.internalId,
-            member?.code,
-            member?.badgeId
-        ]
-        .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
-        .map(ichefStaffRhNormalizeIdentity);
-
-        if (ids.some(id => memberIds.includes(id))) return true;
-
-        return Boolean(
-            pin &&
-            String(member?.pin || '').trim() === pin
-        );
-    }) || null;
+    const id=String(staff.id??'');
+    if(!id)return null;
+    const rows=ichefStaffPortalArray(activeOrders.DIRECTORY_MASTER).filter(m=>String(m?.id??m?.staffId??m?.employeeId??m?.rhId??'')===id);
+    return rows.length===1&&rows[0].active!==false?rows[0]:null;
 }
 
 function ichefStaffRhCandidateIds(staff = {}, rhStaff = null) {
-    return [...new Set([
-        staff?.id,
-        staff?.staffId,
-        staff?.employeeId,
-        staff?.rhId,
-        staff?.matricule,
-        rhStaff?.id,
-        rhStaff?.staffId,
-        rhStaff?.employeeId,
-        rhStaff?.rhId,
-        rhStaff?.matricule
-    ]
-    .filter(v => v !== undefined && v !== null && String(v).trim() !== '')
-    .map(v => String(v).trim()))];
+    const id=String(staff.id??'');
+    return id?[id]:[];
 }
 
 
@@ -28668,19 +28625,9 @@ function ichefStaffRhNormalizeRequest(raw = {}) {
 }
 
 function ichefStaffRhRequestBelongsTo(request, staff, rhStaff) {
-    const ids = new Set(
-        ichefStaffRhCandidateIds(staff,rhStaff)
-            .map(v => String(v))
-    );
-
-    if (ids.has(String(request?.staffId || ''))) return true;
-    if (ids.has(String(request?.employeeId || ''))) return true;
-
-    const pin = String(staff?.pin || rhStaff?.pin || '').trim();
-    return Boolean(
-        pin &&
-        String(request?.staffPin || request?.pin || '').trim() === pin
-    );
+    const id=String(staff.id??'');
+    const owners=[request?.staffId,request?.employeeId].filter(v=>v!==null&&v!==undefined&&v!=='').map(String);
+    return Boolean(id&&owners.length&&owners.every(v=>v===id));
 }
 
 function ichefStaffRhMergeRequests(activeOrders, staff, rhStaff) {
@@ -31345,9 +31292,107 @@ app.get('/api/staff/chef/access',async(req,res)=>{
 });
 
 
+// B9C BEGIN
+// V365I-B9C — lecture personnelle, PILOTE isolé, aucun nouveau pointage ni écriture.
+const TT_B9C_TYPES=Object.freeze({conge:'Vacances / congés payés',vacances:'Vacances / congés payés',recup:'Récupération',recuperation:'Récupération',maladie:'Arrêt maladie',accident_travail:'Accident du travail',maternite:'Maternité',paternite:'Paternité / accueil enfant',parental:'Congé parental',enfant_malade:'Enfant malade / proche aidé',evenement_familial:'Événement familial',deces:'Décès / deuil',formation:'Formation',sans_solde:'Congé sans solde',absence_autorisee:'Absence autorisée',absence_injustifiee:'Absence non justifiée',off:'Repos',jour_off:'Repos',ferie:'Jour férié',present:'Travail',off_matin:'Soir seul',off_soir:'Matin seul'});
+const ttB9cOwn=(o,k)=>o&&Object.hasOwn(o,k)?o[k]:undefined;
+const ttB9cArray=n=>Array.isArray(n?.data)?n.data:Array.isArray(n)?n:[];
+const ttB9cId=x=>typeof x==='string'||typeof x==='number'?String(x):'';
+const ttB9cLabel=x=>typeof x==='string'?x.slice(0,240):'';
+function ttB9cDay(x){if(typeof x!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(x))return '';const d=new Date(x+'T12:00:00Z');return Number.isFinite(+d)&&d.toISOString().slice(0,10)===x?x:'';}
+function ttB9cTime(x){const n=x instanceof Date?+x:typeof x==='number'?x:typeof x==='string'?Date.parse(x):NaN;return Number.isFinite(n)&&n>0&&n<8640000000000000?n:null;}
+function ttB9cIso(x){const t=ttB9cTime(x);return t===null?null:new Date(t).toISOString();}
+function ttB9cLocalDay(ms){const a=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Paris',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(ms)).map(x=>[x.type,x.value]));return a.year+'-'+a.month+'-'+a.day;}
+function ttB9cMonth(m){return typeof m==='string'&&/^\d{4}-(0[1-9]|1[0-2])$/.test(m)&&Number(m.slice(0,4))>=2000&&Number(m.slice(0,4))<=2099;}
+function ttB9cBounds(m){const start=m+'-01',d=new Date(start+'T12:00:00Z');d.setUTCMonth(d.getUTCMonth()+1);return {start,end:d.toISOString().slice(0,10)};}
+function ttB9cKind(x){const k=String(x||'').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[ -]+/g,'_');return Object.hasOwn(TT_B9C_TYPES,k)?k:'autre';}
+function ttB9cType(x){return TT_B9C_TYPES[ttB9cKind(x)]||'Autre absence / statut';}
+function ttB9cHours(x){return x!==null&&x!==undefined&&x!==''&&Number.isFinite(Number(x))&&Number(x)>=0?Math.round(Number(x)*100)/100:null;}
+function ttB9cOwner(row,id){const owners=[row?.staffId,row?.employeeId].filter(v=>v!==undefined&&v!==null&&v!=='').map(ttB9cId);return owners.length>0&&owners.every(v=>v===id);}
+function ttB9cStatus(x){const s=String(x||'').toUpperCase();if(['ACCEPTED','APPROVED','VALIDATED','ACCEPTE','ACCEPTÉ','VALIDE','VALIDÉ','APPROUVE','APPROUVÉ'].includes(s))return 'Acceptée';if(['REFUSED','REJECTED','DENIED','REFUSE','REFUSÉ'].includes(s))return 'Refusée';if(['CANCELLED','CANCELED','ANNULE','ANNULÉ'].includes(s))return 'Annulée';if(['PENDING','EN_ATTENTE','WAITING',''].includes(s))return 'En attente';return 'Statut non reconnu';}
+function ttB9cPrimary(o,id){const rows=ttB9cArray(o.STAFF_ACCESS).filter(r=>ttB9cId(r?.id)===id);const dir=ttB9cArray(o.DIRECTORY_MASTER).filter(r=>ttB9cId(r?.id??r?.staffId??r?.employeeId??r?.rhId)===id);return rows.length===1&&rows[0].active!==false&&dir.length<=1&&!dir.some(r=>r.active===false);}
+function ttB9cProject(o,id,m,archive=[],now=Date.now(),forgotDocs=[]){
+ const {start,end}=ttB9cBounds(m),within=d=>d>=start&&d<end, today=ttB9cLocalDay(now);
+ const planNode=ttB9cOwn(ttB9cOwn(o.TIMESHEETS_MASTER?.data,m),id)||{};
+ const realNode=ttB9cOwn(ttB9cOwn(ttB9cOwn(o.RH_TIMESHEET_REAL?.data?.months,m),'staff'),id)?.days||{};
+ const publication=ttB9cOwn(o.PLANNING_PUBLICATIONS_MASTER?.data,m)?.status;
+ const days=[],absences=[],punches=[],corrections=[],requests=[],planningChanges=[],punchRequests=[];
+ const raw=Object.entries(realNode),realByDay=new Map();
+ for(const [k,v] of raw){const d=ttB9cDay(v?.date)||ttB9cDay(m+'-'+String(k).padStart(2,'0'));if(within(d)&&!realByDay.has(d))realByDay.set(d,v);}
+ for(let i=1;i<=31;i++){const d=ttB9cDay(m+'-'+String(i).padStart(2,'0'));if(!d||d>today)continue;
+  const a=realByDay.get(d),p=publication==='published'?ttB9cOwn(planNode,String(i))??ttB9cOwn(planNode,String(i).padStart(2,'0')):null;
+  if(a||p){const planned=p?ttB9cHours(ichefStaffRhPlanningHours(p)):null;
+   days.push({date:d,plannedHours:planned,rawHours:a?ttB9cHours(a.rawWorkedHours):null,retainedHours:a?ttB9cHours(a.workedHours):null,corrected:!!a?.correction,anomalies:Array.isArray(a?.anomalies)?[...new Set(a.anomalies.map(x=>ttB9cLabel(x?.code)).filter(Boolean))]:[]});
+  }
+  if(p&&p.status&&!['present','off_matin','off_soir','off','ferie'].includes(ttB9cKind(p.status)))absences.push({date:d,type:ttB9cType(p.status),source:'Planning publié'});
+ }
+ const seenPunch=new Map();for(const p of [...archive,...ttB9cArray(o.PUNCHES_MASTER)]){
+  if(ttB9cId(p?.staffId)!==id)continue;const t=ttB9cTime(p.timestamp);if(t===null||!within(ttB9cLocalDay(t)))continue;const key=ttB9cId(p.punchId??p.id);if(!key)continue;
+  const type=String(p.type||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase();
+  const value={at:new Date(t).toISOString(),type:type==='ENTREE'?'Entrée':type==='SORTIE'?'Sortie':'Pointage (type non reconnu)'};
+  if(seenPunch.has(key)&&JSON.stringify(seenPunch.get(key))!==JSON.stringify(value))throw new Error('PUNCH_CONFLICT');
+  seenPunch.set(key,value);
+ }
+ punches.push(...seenPunch.values());punches.sort((a,b)=>a.at.localeCompare(b.at));
+ const seenCorr=new Set(),signatures=new Set();
+ for(const r of ttB9cArray(o.RH_CHANGE_HISTORY)){
+  if(r?.type!=='TIMESHEET_CORRECTION'||!ttB9cOwner(r,id)||!within(ttB9cDay(r.date)))continue;
+  const row={date:r.date,at:ttB9cIso(r.timestamp??r.at),before:ttB9cHours(r.previousWorkedHours),after:ttB9cHours(r.correctedWorkedHours),reason:ttB9cLabel(r.reason),actor:ttB9cLabel(r.actor)||'RH',source:'Journal RH'};
+  const key=ttB9cId(r.id)||JSON.stringify(row);if(seenCorr.has(key))continue;seenCorr.add(key);signatures.add(JSON.stringify([row.date,row.at,row.before,row.after]));corrections.push(row);
+ }
+ for(const [date,v] of realByDay){const c=v?.correction;if(!c)continue;const row={date,at:ttB9cIso(c.correctedAt),before:ttB9cHours(c.previousWorkedHours),after:ttB9cHours(c.correctedWorkedHours??v.workedHours),reason:ttB9cLabel(c.reason),actor:ttB9cLabel(c.correctedBy)||'RH',source:'Dernière correction de la feuille'};
+  if(!signatures.has(JSON.stringify([date,row.at,row.before,row.after])))corrections.push(row);}
+ corrections.sort((a,b)=>String(b.at||'').localeCompare(String(a.at||'')));
+ const rq=new Map();for(const r of [...ttB9cArray(o.STAFF_REQUESTS),...ttB9cArray(o.REQUESTS_MASTER)]){
+  if(!ttB9cOwner(r,id))continue;const from=ttB9cDay(r.startDate??r.start),to=ttB9cDay(r.endDate??r.end??from);if(!from||!to||to<from||from>=end||to<start)continue;
+  const key=ttB9cId(r.id??r._id??r.proofId);if(!key)continue;const updated=Math.max(ttB9cTime(r.updatedAt)||0,ttB9cTime(r.decidedAt??r.processedAt)||0,ttB9cTime(r.createdAt??r.timestamp)||0);
+  const old=rq.get(key);const row={from,to,type:ttB9cType(r.requestType??r.type),status:ttB9cStatus(r.status),createdAt:ttB9cIso(r.createdAt??r.timestamp),decidedAt:ttB9cIso(r.decidedAt??r.processedAt),events:[]};
+  const ev=[...(old?.row.events||[]),...(Array.isArray(r.history)?r.history.map(e=>({at:ttB9cIso(e?.at),status:ttB9cStatus(e?.status??e?.action)})).filter(e=>e.at):[])];
+  const chosen=old&&old.updated>updated?old.row:row;chosen.events=[...new Map(ev.map(e=>[JSON.stringify(e),e])).values()].sort((a,b)=>a.at.localeCompare(b.at));rq.set(key,{updated:Math.max(updated,old?.updated||0),row:chosen});
+ }
+ requests.push(...[...rq.values()].map(v=>v.row));requests.sort((a,b)=>a.from.localeCompare(b.from));
+ const seenPlan=new Set();for(const r of [...ttB9cArray(o.PLANNING_VERSIONS_MASTER),...ttB9cArray(o.PLANNING_HISTORY_MASTER)]){
+  if(!ttB9cOwner(r,id)||!within(ttB9cDay(r.date)))continue;const k=ttB9cId(r.id);if(!k||seenPlan.has(k))continue;seenPlan.add(k);
+  // Un brouillon de planning n'est pas une décision officielle; jamais les notes privées.
+  if(publication==='published')planningChanges.push({date:r.date,at:ttB9cIso(r.createdAt??r.timestamp??r.at),before:r.before?.status?ttB9cType(r.before.status):null,after:r.after?.status?ttB9cType(r.after.status):null});
+ }
+ const seenForgot=new Set();for(const doc of forgotDocs){
+  if(doc?.tenantID!=='testenfc'||ttB9cId(doc.staffId)!==id)continue;
+  for(const r of Array.isArray(doc.requests)?doc.requests:[]){const date=ttB9cDay(r?.date),key=ttB9cId(r?.id);if(!within(date)||!key||seenForgot.has(key))continue;seenForgot.add(key);
+   const kinds={ENTREE:'Entrée',SORTIE:'Sortie',DEBUT_PAUSE:'Début pause',FIN_PAUSE:'Fin pause'};
+   punchRequests.push({date,kind:ttB9cOwn(kinds,r.kind)||'Pointage',time:typeof r.time==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(r.time)?r.time:null,status:ttB9cStatus(r.status),createdAt:ttB9cIso(r.createdAt),decidedAt:ttB9cIso(r.decidedAt),decisionReason:ttB9cLabel(r.decisionReason)});
+  }
+ }
+ punchRequests.sort((a,b)=>a.date.localeCompare(b.date));
+ const sum=k=>days.some(d=>d[k]!==null)?Math.round(days.reduce((n,d)=>n+(d[k]??0),0)*100)/100:null;
+ return {success:true,month:m,dateBasis:'Europe/Paris',planningPublished:publication==='published',days,punches,absences,requests,corrections,planningChanges,punchRequests,totals:{planned:sum('plannedHours'),raw:sum('rawHours'),retained:sum('retainedHours')},coverage:'Données encore conservées dans les sources RH. Aucun historique manquant n’est reconstitué; un jour sans donnée ne vaut pas zéro heure ni absence.'};
+}
+function ttB9cEnabled(t){return process.env.ICHEF_STAFF_HISTORY_V365I_B9C==='true'&&t==='testenfc';}
+async function ttB9cRoute(req,res){
+ res.setHeader('Cache-Control','private, no-store, max-age=0');res.setHeader('Pragma','no-cache');res.setHeader('Vary','Origin, Authorization, X-iCHEF-Tenant, X-iCHEF-Device');
+ const fail=(status,error)=>res.status(status).json({success:false,error});
+ try{
+  if(!ttB9cEnabled(cleanString(req.headers?.['x-ichef-tenant'])))return fail(404,'Historique pilote indisponible.');
+  if(Object.keys(req.query||{}).some(k=>!['month'].includes(k))||!ttB9cMonth(req.query?.month))return fail(400,'Mois invalide.');
+  const a=await ichefLoadActiveStaffSession(req);const id=ttB9cId(a?.claims?.staffId);
+  if(!a?.ok||!ttB9cEnabled(a.tenantID)||!id||id!==ttB9cId(a.staff?.id)||a.claims?.accessChannel!=='STAFF_PWA'||a.claims?.deviceTrusted!==true||!a.claims?.deviceId)return fail(401,'Session collaborateur ou appareil non autorisé.');
+  const device=await IchefStaffTrustedDevice.findOne({tenantID:a.tenantID,staffId:id,deviceHash:ichefStaffDeviceHash(a.claims.deviceId),revokedAt:null},{_id:1}).lean();
+  const o=a.state?.activeOrders||{};if(!device||!ttB9cPrimary(o,id))return fail(403,'Accès individuel à vérifier avec RH.');
+  const m=req.query.month,{start,end}=ttB9cBounds(m),min=Date.parse(start+'T00:00:00Z')-86400000,max=Date.parse(end+'T00:00:00Z')+86400000;
+  const rows=await RhPunchRecord.find({tenantID:a.tenantID,staffId:id,timestamp:{$gte:min,$lt:max}},{_id:0,punchId:1,staffId:1,timestamp:1,type:1}).sort({timestamp:1}).limit(10001).lean();
+  if(rows.length>10000)return fail(503,'Volume incompatible avec ce pilote; contactez RH.');
+  const forgot=await ichefForgotCollectionV350().find({tenantID:a.tenantID,staffId:id,requests:{$elemMatch:{date:{$gte:start,$lt:end}}}},{projection:{_id:0,tenantID:1,staffId:1,requests:1}}).limit(1001).toArray();
+  if(forgot.length>1000)return fail(503,'Volume incompatible avec ce pilote; contactez RH.');
+  return res.json(ttB9cProject(o,id,m,rows,Date.now(),forgot));
+ }catch(_){return fail(503,'Historique momentanément indisponible. Réessayez.');}
+}
+app.get('/api/staff/personal-history/v365i-b9c',ttB9cRoute);
+// B9C END
+
 app.get(
     '/api/staff/dashboard',
     async (req,res) => {
+        res.setHeader('Cache-Control','private, no-store');
         try {
             const auth =
                 await ichefLoadActiveStaffSession(
