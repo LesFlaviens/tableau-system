@@ -202,7 +202,7 @@ function allowedRoute(method,p){
 function protectedHeaders(res){
   const csp="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss://"+HOST+"; object-src 'none'; frame-src 'self' blob:; worker-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
   const set=res.setHeader.bind(res);
-  const forced={"content-security-policy":csp,"cache-control":"no-store, private","referrer-policy":"no-referrer","x-content-type-options":"nosniff","x-frame-options":"DENY"};
+  const forced={"content-security-policy":csp,"cache-control":"no-store, private","referrer-policy":"same-origin","x-content-type-options":"nosniff","x-frame-options":"DENY"};
   res.setHeader=function(k,v){const n=String(k).toLowerCase();return set(k,Object.hasOwn(forced,n)?forced[n]:v);};
   for(const [k,v] of Object.entries(forced))set(k,v);
 }
@@ -385,6 +385,20 @@ function selftest(){
       assert(!r.headers["set-cookie"].includes(secret));assert(!r.body.includes(secret));
       assert.equal(mockHttp("POST","/__b9c/login",login,"gate=mauvais").res.statusCode,403);
       assert.equal(mockHttp("POST","/__b9c/login",{...login,origin:"https://other.invalid"},"gate="+secret).res.statusCode,403);
+    });
+    test("formulaires navigateur : origine locale et logout, origine externe ou nulle refusee",()=>{
+      const secret="fake-secret-for-local-test-0123456789";
+      const form={origin:ORIGIN,"sec-fetch-site":"same-origin","content-type":"application/x-www-form-urlencoded"};
+      const loginPage=mockHttp("GET","/__b9c/login",{}).res;
+      assert.equal(loginPage.headers["referrer-policy"],"same-origin");
+      const login=mockHttp("POST","/__b9c/login",form,"gate="+encodeURIComponent(secret)).res;
+      assert.equal(login.statusCode,303);
+      const cookie=login.headers["set-cookie"].split(";")[0];
+      assert.equal(mockHttp("GET","/",{cookie}).res.headers["referrer-policy"],"same-origin");
+      const logout=mockHttp("POST","/__b9c/logout",{...form,cookie}).res;
+      assert.equal(logout.statusCode,303);assert(logout.headers["set-cookie"].includes("Max-Age=0"));
+      for(const origin of ["null","https://other.invalid",undefined])assert.equal(mockHttp("POST","/__b9c/login",{...form,origin},"gate="+secret).res.statusCode,403);
+      assert.equal(mockHttp("POST","/__b9c/login",{...form,"sec-fetch-site":"cross-site"},"gate="+secret).res.statusCode,403);
     });
     test("tenant JSON bloque sans modifier auth metier",()=>{const req={body:{tenantID:"autre"},query:{}};let code;const res={setHeader(){},end(){code=this.statusCode}};gate.tenantMiddleware(req,res,()=>{throw Error("bypass")});assert.equal(code,403);assert(tenantOk({tenantID:"testenfc"}));assert(tenantOk({tenantID:"TESTENFC"}));assert(!tenantOk({tenantID:["testenfc","autre"]}));});
     test("Socket.IO exige le cookie et une origine valide",()=>{const v=gate.newCookie();let x;gate.allowSocketRequest({headers:{}},(_,a)=>x=a);assert.equal(x,false);gate.allowSocketRequest({headers:{cookie:COOKIE+"="+v,origin:ORIGIN}},(_,a)=>x=a);assert.equal(x,true);gate.allowSocketRequest({headers:{cookie:COOKIE+"="+v,origin:"https://tableau-system.onrender.com"}},(_,a)=>x=a);assert.equal(x,false);});
