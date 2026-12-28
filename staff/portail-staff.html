@@ -5897,7 +5897,12 @@ html body #staffForgotCodePanel small,html body .staff-activation-shell small,ht
       </article>
 
       <article class="card" id="historique">
-        <div class="card-header"><h3>Historique RH personnel</h3><span class="spacer"></span><button class="link" id="rh-history-print-btn" type="button">Imprimer</button><span class="rh-sync-chip">5 ans</span></div>
+        <div class="card-header"><h3>Historique RH personnel</h3><span class="spacer"></span><button class="link" id="rh-history-print-btn" type="button">Imprimer</button><span class="rh-sync-chip">Données disponibles</span></div>
+        <div id="tt-b9c" hidden>
+          <h3>Mon historique détaillé</h3>
+          <div class="b9c-controls"><label>Mois <input id="tt-b9c-month" type="month" min="2000-01" max="2099-12"></label><button id="tt-b9c-go" type="button">Consulter</button></div>
+          <p id="tt-b9c-status" role="status"></p><div id="tt-b9c-results"></div>
+        </div>
         <div class="card-body" id="rh-history-list"><div class="empty">Historique RH en attente de synchronisation.</div></div>
       </article>
 
@@ -6067,6 +6072,7 @@ function staffDeviceId(){
 }
 
 function clearStaffAuth(){
+  try{window.ichefB9cClearHistory?.();}catch(_){}
   try{window.ichefV358ClearSheets?.();}catch(_){}
   try{window.ichefStaffChefResetV301?.();}catch(_){}
   try{ disconnectStaffRealtime(); }catch(_){}
@@ -15904,6 +15910,58 @@ new MutationObserver(sessionCheck).observe(document.body,{attributes:true,attrib
 setInterval(()=>{if(!document.hidden)void refresh();},15000);setInterval(sessionCheck,500);void launch();if(!pending)void refresh();
 })();
 </script>
+<style id="tt-b9c-history-style">
+#tt-b9c[hidden]{display:none!important}
+#tt-b9c{border-top:1px solid var(--border, #657379);padding:16px;display:grid;gap:12px}
+#tt-b9c .b9c-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
+#tt-b9c label{display:grid;gap:5px;font-weight:700}
+#tt-b9c input,#tt-b9c button{color:inherit;background:var(--panel,#15242c);border:1px solid var(--border,#819198);border-radius:8px;padding:10px;font:inherit;min-height:44px}
+#tt-b9c button{cursor:pointer;font-weight:700}
+#tt-b9c .b9c-totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px}
+#tt-b9c .b9c-totals div,#tt-b9c .b9c-row{border:1px solid var(--border,#657379);border-radius:8px;padding:10px;overflow-wrap:anywhere}
+#tt-b9c .b9c-totals strong{display:block;font-size:1.25em}
+#tt-b9c details{border:1px solid var(--border,#657379);border-radius:10px;padding:10px}
+#tt-b9c summary{cursor:pointer;font-weight:800;padding:6px}
+#tt-b9c .b9c-list{display:grid;gap:5px;margin-top:8px}
+#tt-b9c-status{margin:0;overflow-wrap:anywhere}
+</style>
+<script id="tt-b9c-history-script">
+(()=>{'use strict';
+const root=document.getElementById('tt-b9c'),month=document.getElementById('tt-b9c-month'),go=document.getElementById('tt-b9c-go'),status=document.getElementById('tt-b9c-status'),body=document.getElementById('tt-b9c-results');if(!root||!month||!go||!body)return;
+let owner='',seq=0,controller=null;
+const localDate=new Intl.DateTimeFormat('fr-FR',{timeZone:'Europe/Paris',dateStyle:'short',timeStyle:'medium'});
+const currentMonth=()=>{const a=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Paris',year:'numeric',month:'2-digit'}).formatToParts(new Date()).map(x=>[x.type,x.value]));return a.year+'-'+a.month;};
+function identity(){try{if(document.body.classList.contains('staff-login-open')||!requireStaffSession()||String(currentTenant()).toLowerCase()!=='testenfc')return '';const h=authHeaders();return JSON.stringify([currentTenant(),readProfile()?.id,h.Authorization,h['X-iCHEF-Device']]);}catch(_){return '';}}
+function reset(){seq++;controller?.abort();controller=null;owner='';body.replaceChildren();status.textContent='';month.value=currentMonth();go.disabled=false;root.hidden=true;}
+function sync(){const who=identity();if(who!==owner){reset();if(who){owner=who;root.hidden=false;status.textContent='Choisissez un mois pour consulter vos données personnelles.';}}return who;}
+window.ichefB9cClearHistory=reset;
+function make(tag,txt,cls){const e=document.createElement(tag);if(txt!==undefined)e.textContent=txt;if(cls)e.className=cls;return e;}
+function when(v){if(!v)return 'Date non disponible';const d=new Date(v);return Number.isFinite(+d)?localDate.format(d):'Date non disponible';}
+function hrs(v){return typeof v==='number'?v.toLocaleString('fr-FR',{maximumFractionDigits:2})+' h':'Non renseigné';}
+function date(v){return typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)?v.split('-').reverse().join('/'):'Date inconnue';}
+function section(title,rows,format,open=false){const d=make('details');d.open=open;d.append(make('summary',title+' ('+rows.length+')'));const list=make('div',undefined,'b9c-list');if(!rows.length)list.append(make('p','Aucune donnée disponible pour ce mois.'));for(const r of rows){const lines=format(r);const row=make('div',undefined,'b9c-row');row.append(make('strong',lines[0]));for(const s of lines.slice(1))row.append(make('div',s));list.append(row);}d.append(list);body.append(d);}
+function render(d){
+ body.replaceChildren();const totals=make('div',undefined,'b9c-totals');
+ for(const [k,label] of [['planned','Heures planifiées'],['raw','Heures brutes'],['retained','Heures retenues RH']]){const col=make('div');col.append(make('span',label),make('strong',hrs(d.totals[k])));totals.append(col);}body.append(totals);
+ body.append(make('p',d.coverage));if(!d.planningPublished)body.append(make('p','Planning publié indisponible pour ce mois : les absences planifiées ne sont pas affichées. Les demandes restent consultables.'));
+ section('Heures par jour',d.days,r=>[date(r.date)+(r.corrected?' · Rectifié RH':''),'Planifié : '+hrs(r.plannedHours)+' · Brut : '+hrs(r.rawHours)+' · Retenu : '+hrs(r.retainedHours),...(r.anomalies.length?['À vérifier : '+r.anomalies.join(', ')]:[])],true);
+ section('Pointages d’origine',d.punches,r=>[r.type,when(r.at)]);
+ section('Congés et autres absences dans le planning',d.absences,r=>[r.type,date(r.date)+' · '+r.source]);
+ section('Demandes de congés et absences',d.requests,r=>[r.type+' · '+r.status,date(r.from)+' → '+date(r.to),...(r.decidedAt?['Décision : '+when(r.decidedAt)]:[]),...r.events.map(e=>when(e.at)+' · '+e.status)],true);
+ section('Demandes de régularisation de pointage',d.punchRequests,r=>[date(r.date)+' · '+r.kind+' '+(r.time||'')+' · '+r.status,'Demande : '+when(r.createdAt),...(r.decidedAt?['Décision : '+when(r.decidedAt)+' · '+(r.decisionReason||'Motif non renseigné')]:[]),'Une demande acceptée ne modifie pas à elle seule le pointage original.']);
+ section('Rectifications RH : avant / après',d.corrections,r=>[date(r.date)+' · '+hrs(r.before)+' → '+hrs(r.after),'Saisie : '+when(r.at)+' · '+r.actor,'Motif : '+(r.reason||'Non renseigné'),r.source],true);
+ section('Modifications du planning publié',d.planningChanges,r=>[date(r.date),(r.before||'Non renseigné')+' → '+(r.after||'Non renseigné'),when(r.at)]);
+}
+async function load(){const who=sync();if(!who||controller)return;const selected=month.value;if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(selected))return;const serial=++seq;controller=new AbortController();go.disabled=true;body.replaceChildren();status.textContent='Chargement…';
+ try{const r=await fetch(SERVER_URL+'/api/staff/personal-history/v365i-b9c?month='+encodeURIComponent(selected),{headers:authHeaders(),cache:'no-store',credentials:'omit',signal:controller.signal});const d=await r.json().catch(()=>null);if(who!==identity()||serial!==seq||month.value!==selected)return;if(!r.ok||d?.success!==true){status.textContent=d?.error||'Historique non disponible.';return;}if(d.month!==selected||!d.totals||!['days','punches','absences','requests','corrections','planningChanges','punchRequests'].every(k=>Array.isArray(d[k])))throw Error('Format inattendu');render(d);status.textContent='Historique affiché · '+selected+' · heures Europe/Paris';}
+ catch(e){if(who===identity()&&serial===seq){body.replaceChildren();status.textContent='Historique indisponible. Réessayez.';}}
+ finally{if(serial===seq){controller=null;go.disabled=false;}}
+}
+go.addEventListener('click',load);month.addEventListener('change',()=>{seq++;controller?.abort();controller=null;go.disabled=false;body.replaceChildren();status.textContent='Cliquez sur Consulter pour charger ce mois.';});
+new MutationObserver(sync).observe(document.body,{attributes:true,attributeFilter:['class']});setInterval(sync,700);window.addEventListener('pagehide',reset);window.addEventListener('pageshow',sync);sync();
+})();
+</script>
+
 </body>
 
 
