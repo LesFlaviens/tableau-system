@@ -258,7 +258,7 @@ function makeGate(gate,ready){
     }
     if(!ready())return send(res,503,"B9C database not ready");
     if(p==="/"){
-      return send(res,200,'<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Recette B9C</title><body style="font:16px system-ui;background:#101820;color:#fff;max-width:650px;margin:10vh auto;padding:24px"><h1>iCHEF B9C - TEST PRIVE</h1><p>Base isolee. Aucun compte ou document reel.</p><p><a style="color:#c7e9ff" href="/staff/portail-staff.html?tenantID=testenfc">Portail collaborateur</a></p><p><a style="color:#c7e9ff" href="/rh.html?tenantID=testenfc">RH / Direction</a></p><p>Les comptes fictifs seront configures lors de la recette suivante. Les integrations externes et livraisons de codes sont bloquees.</p><form method="post" action="/__b9c/logout"><button>Fermer le banc</button></form></body></html>',"text/html; charset=utf-8");
+      return send(res,200,'<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Recette B9C</title><body style="font:16px system-ui;background:#101820;color:#fff;max-width:650px;margin:10vh auto;padding:24px"><h1>iCHEF B9C - TEST PRIVE</h1><p>Base isolee. Aucun compte ou document reel.</p><p><a style="color:#c7e9ff" href="/staff/portail-staff.html?tenantID=testenfc">Portail collaborateur</a></p><p><a style="color:#c7e9ff" href="/rh.html?tenantID=testenfc">RH / Direction</a></p><p>Etablissement fictif : Restaurant B9C. Alice et Bruno sont enregistres, mais pas encore actives. Les integrations externes et livraisons de codes restent bloquees.</p><form method="post" action="/__b9c/logout"><button>Fermer le banc</button></form></body></html>',"text/html; charset=utf-8");
     }
     if(req.method==="POST"&&p==="/__b9c/logout"){
       res.setHeader("Set-Cookie",COOKIE+"=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");res.statusCode=303;res.setHeader("Location","/__b9c/login");return res.end();
@@ -307,6 +307,81 @@ function deniedRead(e,name){
   const msg=String(e.errmsg||e.message||"");const a="user is not allowed to do action [find] on ["+OTHER_DB+"."+name;
   return e.code===13||(e.code===8000&&e.codeName==="AtlasError"&&(msg===a||msg===a+"]"));
 }
+// Fixed fixture for the private B9C acceptance environment only.
+// No existing document is changed, no delivery, no account activation.
+const FIXTURE_ID="ichef-b9c-fixture-v1";
+const FIXTURE_TENANT="testenfc";
+const FIXTURE_NAME="Restaurant B9C - FICTIF";
+const FIXTURE_PEOPLE=Object.freeze([
+  {id:"B9C-ALICE",firstName:"Alice",lastName:"Recette",email:"alice.b9c@example.invalid"},
+  {id:"B9C-BRUNO",firstName:"Bruno",lastName:"Recette",email:"bruno.b9c@example.invalid"}
+]);
+const FIXTURE_MODULES=Object.freeze(["admin.html","administration.html","anti-rush.html","assistant-ia.html","bar.html","caissetactile.html","chef-bar.html","chef-patissier.html","chef.html","economat.html","haccp.html","pack-eco.html","portail-client.html","portail-staff.html","pointeuse.html","reservation.html","rh.html","roadmap.html","runner-pass1.html","taches.html","fournisseurs.html","commandes-fournisseurs.html","livraisons-staff.html"]);
+function fixtureDocuments() {
+  const moduleAccess=Object.fromEntries(FIXTURE_MODULES.map(k=>[k,k==="rh.html"||k==="portail-staff.html"]));
+  const tenant={tenantID:FIXTURE_TENANT,__b9cFixture:FIXTURE_ID,clientName:FIXTURE_NAME,
+    email:"direction.b9c@example.invalid",phone:"",status:"ACTIF",plan:"BUSINESS",specialite:"cuisine",
+    pin:String(crypto.randomInt(100000000,1000000000)),maxScreens:5,maxStaff:2,registeredDevices:[],
+    archivedAt:null,isDemoMaster:false,moduleAccess,paymentConfig:{enabled:false,terminals:[]}};
+  const directory=FIXTURE_PEOPLE.map(p=>({...p,name:p.firstName+" "+p.lastName,active:true,role:"STAFF",matricule:p.id}));
+  // Generate undisclosed internal PINs, no password, trusted device or session.
+  const usedPins=new Set();
+  const access=directory.map(p=>{let pin;do{pin=String(crypto.randomInt(100000000000,1000000000000));}while(usedPins.has(pin));usedPins.add(pin);return {...p,pin};});
+  const [a,b]=FIXTURE_PEOPLE.map(p=>p.id),month="2026-12",date="2026-12-08";
+  const node=data=>({data});
+  const state={tenantID:FIXTURE_TENANT,__b9cFixture:FIXTURE_ID,activeOrders:{
+    SETTINGS_MASTER:node({name:FIXTURE_NAME,currency:"EUR"}),
+    STAFF_ACCESS:node(access),DIRECTORY_MASTER:node(directory),
+    TIMESHEETS_MASTER:node({[month]:{
+      [a]:{"1":{status:"conge"},"8":{status:"present",s1:"08:00-16:00",pause:30}},
+      [b]:{"8":{status:"present",s1:"09:00-15:00",pause:30}}}}),
+    PLANNING_PUBLICATIONS_MASTER:node({[month]:{status:"published"}}),
+    RH_TIMESHEET_REAL:node({months:{[month]:{staff:{
+      [a]:{days:{"08":{date,rawWorkedHours:7,workedHours:7.5,correction:{correctedAt:"2026-12-10T12:00:00Z",previousWorkedHours:7,correctedWorkedHours:7.5,reason:"Correction fictive Alice",correctedBy:"RH Recette"}}}},
+      [b]:{days:{"08":{date,rawWorkedHours:5.5,workedHours:5.5}}}
+    }}}}),
+    PUNCHES_MASTER:node([
+      {id:"B9C-A-IN",staffId:a,type:"ENTRÉE",timestamp:Date.parse("2026-12-08T07:00:00Z")},
+      {id:"B9C-A-OUT",staffId:a,type:"SORTIE",timestamp:Date.parse("2026-12-08T14:30:00Z")},
+      {id:"B9C-B-IN",staffId:b,type:"ENTRÉE",timestamp:Date.parse("2026-12-08T08:00:00Z")},
+      {id:"B9C-B-OUT",staffId:b,type:"SORTIE",timestamp:Date.parse("2026-12-08T14:00:00Z")}
+    ]),
+    RH_CHANGE_HISTORY:node([{id:"B9C-A-CORR",staffId:a,type:"TIMESHEET_CORRECTION",date,timestamp:"2026-12-10T12:00:00Z",previousWorkedHours:7,correctedWorkedHours:7.5,reason:"Correction fictive Alice",actor:"RH Recette"}]),
+    STAFF_REQUESTS:node([{id:"B9C-A-REQ",staffId:a,type:"conge",startDate:"2026-12-01",endDate:"2026-12-01",status:"ACCEPTED",createdAt:"2026-11-27T10:00:00Z",decidedAt:"2026-11-28T10:00:00Z"}]),
+    REQUESTS_MASTER:node([]),PLANNING_VERSIONS_MASTER:node([])
+  }};
+  return {tenant,state};
+}
+async function fixtureExisting(collection) {
+  const rows=await collection.find({tenantID:FIXTURE_TENANT}).limit(2).toArray();
+  must(rows.length<=1,"Doublon tenant B9C - intervention requise");
+  if(rows.length)must(rows[0].__b9cFixture===FIXTURE_ID,"Document testenfc non marque - aucune modification");
+  return rows[0]||null;
+}
+async function ensureFixture(db,ObjectId) {
+  must(db.databaseName===DB,"Initialisation B9C refusee hors base de test");
+  const tenants=db.collection("tenants"), states=db.collection("appstates");
+  // Check both collections before writing anything. Refuse an existing unmarked tenant/state.
+  const oldTenant=await fixtureExisting(tenants),oldState=await fixtureExisting(states);
+  const checkTenant=t=>must(t&&t.clientName===FIXTURE_NAME&&t.email==="direction.b9c@example.invalid"&&t.isDemoMaster===false,"Tenant B9C non conforme - aucune modification");
+  const checkState=s=>must(s&&s.activeOrders&&Array.isArray(s.activeOrders.STAFF_ACCESS?.data)&&Array.isArray(s.activeOrders.DIRECTORY_MASTER?.data)&&s.activeOrders.STAFF_ACCESS.data.length===FIXTURE_PEOPLE.length&&s.activeOrders.DIRECTORY_MASTER.data.length===FIXTURE_PEOPLE.length&&FIXTURE_PEOPLE.every(p=>["STAFF_ACCESS","DIRECTORY_MASTER"].every(k=>s.activeOrders[k].data.some(r=>r.id===p.id&&r.email===p.email))),"Identites B9C non conformes - aucune modification");
+  if(oldTenant)checkTenant(oldTenant);
+  if(oldState)checkState(oldState);
+  const {tenant,state}=fixtureDocuments();
+  // Fixed _id prevents concurrent bootstrap inserts even before unique tenantID indexes exist.
+  const insertIfMissing=async(collection,existing,doc,check,id)=>{
+    if(existing)return;
+    try{await collection.insertOne({_id:id,...doc});}
+    catch(e){if(e?.code!==11000)throw e;const recovered=await fixtureExisting(collection);must(recovered,"Conflit initialisation B9C");check(recovered);}
+  };
+  const ids=["b9c-fixture-v1-appstate","b9c-fixture-v1-tenant"].map(s=>crypto.createHash("sha256").update(s).digest("hex").slice(0,24));
+  // No upsert of unknown data; state precedes tenant. A partially completed seed can be resumed.
+  await insertIfMissing(states,oldState,state,checkState,new ObjectId(ids[0]));
+  await insertIfMissing(tenants,oldTenant,tenant,checkTenant,new ObjectId(ids[1]));
+  checkState(await fixtureExisting(states));
+  checkTenant(await fixtureExisting(tenants));
+}
+
 async function preflight(mongoose,uri) {
   const srv=await require("node:dns").promises.resolveSrv("_mongodb._tcp."+CLUSTER);
   must(srv.length===3&&new Set(srv.map(x=>x.name.toLowerCase())).size===3&&srv.every(x=>x.port===27017&&SHARDS.has(x.name.toLowerCase())),"Atlas SRV inattendu");
@@ -319,6 +394,8 @@ async function preflight(mongoose,uri) {
     try{await c.db(OTHER_DB).collection(name).findOne({_id:name});}catch(e){if(!deniedRead(e,name))throw e;denied=true;}
     must(denied,"Isolation B9B non confirmee");
     console.log("B9C PREFLIGHT ATLAS OK - lecture B9C, lecture B9B refusee");
+    await ensureFixture(c.db(DB),mongoose.mongo.ObjectId);
+    console.log("B9C FIXTURE OK - etablissement et identites fictifs, historique decembre 2026");
   }finally{await c.close();}
 }
 async function main(){
@@ -334,7 +411,7 @@ async function main(){
   module.exports.runtime=makeGate(cfg.gate,()=>mongoose.connection.readyState===1&&mongoose.connection.name===DB);
   require(path.join(dest,"server.js"));
 }
-function selftest(){
+async function selftest(){
   const root=process.argv[3]?path.resolve(process.argv[3]):ROOT;
   const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"b9c-runtime-test-"));
   let n=0;function test(label,f){f();n++;console.log("OK",label);}
@@ -405,11 +482,73 @@ function selftest(){
     test("egress port et hote exacts",()=>{assert(allowedSocket([{host:[...SHARDS][0],port:27017}]));assert(allowedSocket([[{host:[...SHARDS][1],port:27017}]]));assert(!allowedSocket([{host:"api.stripe.com",port:443}]));assert(!allowedSocket([{host:[...SHARDS][0],port:443}]));assert(!allowedSocket([{host:"127.0.0.1",port:27017}]));});
     test("Atlas 8000 non generique",()=>{const name="__test";assert(deniedRead({code:13},name));assert(deniedRead({code:8000,codeName:"AtlasError",errmsg:"user is not allowed to do action [find] on ["+OTHER_DB+"."+name+"]"},name));assert(!deniedRead({code:8000,codeName:"AtlasError",errmsg:"other error"},name));});
     test("service workers sans caches ni push",()=>{for(const file of ["staff/sw-staff.js","sw-rh.js","planning-rh/sw.js"]){const s=fs.readFileSync(path.join(tmp,file),"utf8");assert(!s.includes("caches."));assert(!s.includes("showNotification"));assert(s.includes('cache:"no-store"'));}});
+    test("fixture : noms, adresses reservees et aucun droit externe",()=>{
+      const {tenant,state}=fixtureDocuments();
+      assert.equal(tenant.tenantID,FIXTURE_TENANT);
+      assert.equal(tenant.paymentConfig.enabled,false);
+      assert.deepEqual(Object.keys(tenant.moduleAccess).filter(k=>tenant.moduleAccess[k]).sort(),["portail-staff.html","rh.html"]);
+      assert.equal(state.activeOrders.DIRECTORY_MASTER.data.length,2);
+      for(const p of state.activeOrders.STAFF_ACCESS.data){assert(p.email.endsWith("@example.invalid"));assert(/^\d{12}$/.test(p.pin));assert.equal(p.password,undefined);assert.equal(p.trustedDevice,undefined);}
+      assert.equal(new Set(state.activeOrders.STAFF_ACCESS.data.map(p=>p.pin)).size,2);
+      assert(!state.activeOrders.DIRECTORY_MASTER.data.some(p=>p.pin));
+      assert.equal(state.activeOrders.TIMESHEETS_MASTER.data["2026-12"]["B9C-ALICE"]["8"].s1,"08:00-16:00");
+      assert.equal(state.activeOrders.RH_TIMESHEET_REAL.data.months["2026-12"].staff["B9C-BRUNO"].days["08"].workedHours,5.5);
+      assert(!allowedRoute("POST","/api/staff/activation/email/request"));
+    });
+    test("projection de l'historique fictif avec le vrai code B9C",()=>{
+      const src=fs.readFileSync(path.join(root,"server.js"),"utf8").replace(/\r\n/g,"\n");
+      const extract=name=>{const m=src.match(new RegExp("function "+name+"\\([^]*?\\n\\}"));assert(m,name);return m[0];};
+      const block=src.match(/\/\/ B9C BEGIN\n([^]*?)\/\/ B9C END/);assert(block);
+      const ctx=require("node:vm").createContext({Date,Intl,console,app:{get(){}},cleanString:v=>String(v||"").trim().toLowerCase()});
+      require("node:vm").runInContext(["ichefStaffRhParseTime","ichefStaffRhPlanningHours"].map(extract).join("\n")+"\n"+block[1]+"\nthis.project=ttB9cProject;",ctx);
+      const {state}=fixtureDocuments();
+      const project=id=>JSON.parse(JSON.stringify(ctx.project(state.activeOrders,id,"2026-12",[],Date.parse("2026-12-29T12:00:00Z"))));
+      const a=project("B9C-ALICE"), b=project("B9C-BRUNO");
+      assert.deepEqual(a.totals,{planned:7.5,raw:7,retained:7.5});
+      assert.deepEqual(b.totals,{planned:5.5,raw:5.5,retained:5.5});
+      assert.equal(a.punches.length,2);assert.equal(b.punches.length,2);
+      assert.equal(a.corrections.length,1);assert.equal(b.corrections.length,0);
+      assert(!JSON.stringify(b).includes("Correction fictive Alice"));
+    });
+    // Simulate exact Mongo operations, no network / mongoose load during build.
+    class TestObjectId{constructor(id){assert(/^[a-f0-9]{24}$/.test(id));this.id=id;}}
+    const mockDb=(databaseName=DB,initial={})=>{
+      const docs={tenants:[],appstates:[],...initial},writes=[];
+      return {databaseName,docs,writes,collection(name){
+        assert(["tenants","appstates"].includes(name));
+        return {find(q){assert.deepEqual(q,{tenantID:FIXTURE_TENANT});return {limit(n){assert.equal(n,2);return {async toArray(){return docs[name].filter(d=>d.tenantID===q.tenantID).slice(0,n);}};}};},
+          async insertOne(doc){assert.equal(doc.tenantID,FIXTURE_TENANT);assert.equal(doc.__b9cFixture,FIXTURE_ID);assert(!docs[name].some(x=>x.tenantID===doc.tenantID));docs[name].push(doc);writes.push(name);}
+        };
+      }};
+    };
+    async function asyncTest(label,f){await f();n++;console.log("OK",label);}
+    await asyncTest("initialisation strictement B9C, reprise sans modification",async()=>{
+      const db=mockDb();await ensureFixture(db,TestObjectId);assert.deepEqual(db.writes,["appstates","tenants"]);
+      const snapshot=JSON.stringify(db.docs);await ensureFixture(db,TestObjectId);assert.equal(JSON.stringify(db.docs),snapshot);assert.equal(db.writes.length,2);
+    });
+    await asyncTest("aucune ecriture sur B9B ou autre base",async()=>{
+      for(const name of [OTHER_DB,"admin","production"]){const db=mockDb(name);await assert.rejects(ensureFixture(db,TestObjectId));assert.equal(db.writes.length,0);}
+    });
+    await asyncTest("document existant non marque : echec avant toute ecriture",async()=>{
+      for(const name of ["tenants","appstates"]){const db=mockDb(DB,{[name]:[{tenantID:FIXTURE_TENANT,unknown:true}]});await assert.rejects(ensureFixture(db,TestObjectId));assert.equal(db.writes.length,0);}
+    });
+    await asyncTest("doublon et fixture modifiee : refus sans ecrire",async()=>{
+      const {tenant,state}=fixtureDocuments();
+      const db1=mockDb(DB,{tenants:[tenant,{...tenant}]});
+      await assert.rejects(ensureFixture(db1,TestObjectId));assert.equal(db1.writes.length,0);
+      const db2=mockDb(DB,{appstates:[{...state,activeOrders:{}}]});
+      await assert.rejects(ensureFixture(db2,TestObjectId));assert.equal(db2.writes.length,0);
+    });
+    await asyncTest("reprise apres insertion partielle",async()=>{
+      const {state}=fixtureDocuments();const db=mockDb(DB,{appstates:[state]});
+      const snapshot=JSON.stringify(state);await ensureFixture(db,TestObjectId);
+      assert.deepEqual(db.writes,["tenants"]);assert.equal(JSON.stringify(db.docs.appstates[0]),snapshot);
+    });
     console.log("B9C STAGING SELF-TEST OK : "+n+" controles hors ligne; pas de connexion Atlas ni demarrage iCHEF.");
   }finally{fs.rmSync(tmp,{recursive:true,force:true});}
 }
 module.exports={runtime:null};
 if(require.main===module){
-  if(process.argv[2]==="--self-test")selftest();
+  if(process.argv[2]==="--self-test")selftest().catch(e=>{console.error("B9C SELF-TEST REFUSED:",e.b9cSafeMessage||e.name,e.code||"");process.exit(1);});
   else main().catch(e=>{console.error("B9C START REFUSED:",e.b9cSafeMessage||e.name,e.code||"");process.exit(1);});
 }
