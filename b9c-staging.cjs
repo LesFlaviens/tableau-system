@@ -202,6 +202,19 @@ function transform(rel,bytes) {
     s=replaceOnce(s,'<link rel="manifest" href="/staff/manifest-staff.json?v=341">','<link rel="manifest" href="/staff/manifest-staff.json?v=341-b9c3" crossorigin="use-credentials">',"manifest prive");
   }
   if (rel==="staff/portail-staff.html") {
+    s=replaceOnce(s,"function statusLabel(status){","function b9cLabel(value){\n const key=String(value||'').trim().toUpperCase().replace(/ /g,'_');\n const labels={TO_VERIFY:'À vérifier',VERIFIED:'Vérifié',VALIDATED:'Validé',LOCKED:'Verrouillé',OPEN:'Ouvert',CLOSED:'Clôturé',PENDING:'En attente',CREATED:'Créée',ACCEPTED:'Acceptée',REFUSED:'Refusée',REJECTED:'Refusée',CANCELLED:'Annulée',UPDATED:'Modifiée',DECISION:'Décision',PUNCH:'Pointage',REQUEST:'Demande',RH_CORRECTION:'Rectification RH',EMAIL_ACTIVATION_VERIFIED:'Activation par e-mail vérifiée',TRUSTED_DEVICE:'Appareil de confiance'};\n return labels[key]||String(value||'').replaceAll('_',' ');\n}\nfunction statusLabel(status){","Staff B9C.1");
+    s=replaceOnce(s,"String(hours.monthStatus||'TO_VERIFY').replaceAll('_',' ')","b9cLabel(hours.monthStatus||'TO_VERIFY')","Staff B9C.1");
+    s=replaceOnce(s,"String(row.status||'TO_VERIFY').replaceAll('_',' ')","b9cLabel(row.status||'TO_VERIFY')","Staff B9C.1");
+    s=replaceOnce(s,"String(sessionStorage.getItem('ichef_staff_identity_mode')||'Session signée').replaceAll('_',' ')","b9cLabel(sessionStorage.getItem('ichef_staff_identity_mode')||'Session signée')","Staff B9C.1");
+    s=replaceOnce(s,"safeText(event.action,'Événement')","b9cLabel(safeText(event.action,'Événement'))","Staff B9C.1");
+    s=replaceOnce(s,"safeText(event.type,'RH')","b9cLabel(safeText(event.type,'RH'))","Staff B9C.1");
+    s=replaceOnce(s,"class=\"staff-punch-type\">${escapeHtml(type)}","class=\"staff-punch-type\">${escapeHtml(b9cLabel(type))}","Staff B9C.1");
+    s=replaceOnce(s,"safeText(request.decidedBy,'—')","safeText(String(request.decidedBy||'').trim() || (request.decidedAt?'Responsable non renseigné':'En attente'))","Staff B9C.1");
+    s=replaceOnce(s,"safeText(request.startDate)","safeText(request.startDate).replace(/^(\\d{4})-(\\d{2})-(\\d{2})$/,(_,y,m,d)=>[d,m,y].join('/'))","Staff B9C.1");
+    s=replaceOnce(s,"safeText(request.endDate)","safeText(request.endDate).replace(/^(\\d{4})-(\\d{2})-(\\d{2})$/,(_,y,m,d)=>[d,m,y].join('/'))","Staff B9C.1");
+    s=replaceOnce(s,"const boot=()=>{wireInternalNav();setTimeout(()=>Promise.all([loadTasks(),loadDeliveries()]),350)};\nif(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();\nwindow.addEventListener('pageshow',()=>setTimeout(()=>Promise.all([loadTasks(),loadDeliveries()]),180));\n","// B9C.1 : les routes /api/ops restent hors du périmètre de recette.\nfor(const id of ['staff-ops-task-new','staff-ops-deliveries-refresh']){\n const el=$o(id);if(el){el.disabled=true;el.style.display='none'}\n}\nfor(const [kind,label] of [['tasks','Tâches'],['deliveries','Livraisons']]){\n const root=$o('staff-ops-'+kind+'-preview');\n if(root)root.textContent=label+' hors périmètre du test B9C.';\n}\n","Staff B9C.1");
+    s=replaceOnce(s,"function focusStaffSection(id){","// Synchroniser le menu lorsque les deux panneaux voisins sont consultés directement.\nfunction b9cSelectSection(id){\n document.querySelectorAll('.side-nav .nav-item[href^=\"#\"],.bottom-nav .bottom-item[href^=\"#\"]').forEach(link=>{\n  const on=link.getAttribute('href')==='#'+id;\n  link.classList.toggle('active',on);\n  if(on)link.setAttribute('aria-current','location');else link.removeAttribute('aria-current');\n });\n}\ndocument.addEventListener('click',event=>{\n const panel=event.target.closest?.('#historique,#documents');\n if(panel)b9cSelectSection(panel.id);\n},true);\nfunction focusStaffSection(id){","Staff B9C.1");
+    s=replaceOnce(s,"  document.querySelectorAll('.side-nav .nav-item[href^=\"#\"],.bottom-nav .bottom-item[href^=\"#\"]')\n    .forEach(link => {\n      const active = link.getAttribute('href') === `#${id}` ||\n        (id === 'accueil' && link.getAttribute('href') === '#accueil');\n      link.classList.toggle('active', active);\n    });","  b9cSelectSection(id);","Staff B9C.1");
     // The gate cookie must accompany local fetches, while the server strips it before business handlers.
     // same-origin never sends the cookie to external domains; the real Bearer/identity headers stay intact.
     const omitted=(s.match(/credentials:\s*'omit'/g)||[]).length;
@@ -625,6 +638,19 @@ async function selftest(){
   try{
     test("60 empreintes sources",()=>verifySource(root));
     test("copie isolee",()=>buildRuntime(root,tmp));
+    const staff1=fs.readFileSync(path.join(tmp,'staff/portail-staff.html'),'utf8');
+    test("B9C.1 libelles RH",()=>{
+      const label=require('node:vm').runInNewContext('('+staff1.match(/function b9cLabel[^]*?\n}/)[0]+')');
+      assert.equal(label('TO_VERIFY'),'À vérifier');assert.equal(label('CREATED'),'Créée');assert.equal(label('ACCEPTED'),'Acceptée');
+    });
+    test("B9C.1 operations isolees",()=>{
+      for(const url of ['/api/ops/tasks','/api/ops/deliveries'])for(const method of ['GET','POST','PUT'])assert(!allowedRoute(method,url));
+      assert(staff1.includes('hors périmètre du test B9C.'));assert(!staff1.includes('const boot=()=>{wireInternalNav()'));
+    });
+    test("B9C.1 onglet RH actif",()=>{
+      let selected=[];const links=['documents','historique'].map(id=>({getAttribute:()=>('#'+id),classList:{toggle:(k,on)=>{if(on)selected.push(id)}},setAttribute(){},removeAttribute(){}}));
+      require('node:vm').runInNewContext('('+staff1.match(/function b9cSelectSection[^]*?\n}/)[0]+')',{document:{querySelectorAll:()=>links}})('historique');assert.deepEqual(selected,['historique']);
+    });
     test("sources originales inchangées",()=>verifySource(root));
     test("aucune URL de production dans la copie active",()=>{
       for(const file of Object.keys(HASHES).filter(x=>!EXCLUDED.has(x)&&/\.(?:html|js|json|css|webmanifest)$/.test(x))){
