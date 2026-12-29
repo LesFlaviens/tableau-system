@@ -109,6 +109,55 @@ function rewrite(text) {
     ;
 }
 const NETWORK_ONLY_SW = `"use strict";\n// B9C: aucun cache, aucune notification systeme, aucun mode hors ligne.\nself.addEventListener("install", e=>e.waitUntil(self.skipWaiting()));\nself.addEventListener("activate", e=>e.waitUntil(self.clients.claim()));\nself.addEventListener("fetch", e=>{if(new URL(e.request.url).origin===self.location.origin)e.respondWith(fetch(e.request,{cache:"no-store"}));});\n`;
+// Only injected into the verified, disposable B9C Staff copy.
+// Browser installation requires a genuine click and native confirmation.
+function b9cStaffInstallSupport(){
+  let pending=null,busy=false,installed=false,accepted=false;
+  const get=id=>document.getElementById(id);
+  function refresh(){
+    const button=get("staffPwaRequiredInstall");
+    if(!button)return;
+    button.disabled=busy||installed||accepted;
+    button.textContent=installed?"APPLICATION B9C INSTALLÉE":accepted?"INSTALLATION ACCEPTÉE":busy?"INSTALLATION…":"INSTALLER iCHEF STAFF B9C";
+  }
+  function report(text,help=false){
+    const box=get("staffPwaInstallActionV227");
+    if(box){box.textContent=text;box.hidden=false;}
+    const guide=get("staffPwaManualInstructionsV227");
+    if(guide)guide.hidden=!help;
+  }
+  const fallback="Le navigateur ne propose pas encore l’installation directe. Utilisez les indications ci-dessous ou ouvrez la page d’installation B9C dans Chrome ou Edge normal.";
+  window.addEventListener("beforeinstallprompt",event=>{
+    event.preventDefault();
+    if(!installed&&!accepted){pending=event;refresh();}
+  });
+  window.addEventListener("appinstalled",()=>{
+    installed=true;pending=null;
+    report("iCHEF Staff B9C est installé. Ouvrez son icône dédiée pour vous connecter.");
+    refresh();
+  });
+  document.addEventListener("DOMContentLoaded",refresh,{once:true});
+  window.__b9cInstallStaff=async function(){
+    if(busy||installed||accepted)return;
+    if(!pending){report(fallback,true);return;}
+    const event=pending;pending=null;busy=true;refresh();
+    try{
+      // Must occur synchronously in the click handler, before any awaited work.
+      const result=await event.prompt();
+      const choice=result?.outcome?result:await event.userChoice;
+      if(installed)return;
+      if(choice?.outcome==="accepted"){
+        accepted=true;
+        report("Installation acceptée. Ouvrez l’icône iCHEF Staff B9C lorsque le navigateur a terminé.");
+      }else{
+        report("Installation non confirmée. Réessayez si le navigateur le permet, ou utilisez le menu du navigateur.",true);
+      }
+    }catch(_){
+      if(!installed)report(fallback,true);
+    }finally{busy=false;refresh();}
+  };
+}
+
 function transform(rel,bytes) {
   if (!/\.(?:html|js|json|css|webmanifest)$/i.test(rel)) return bytes;
   let s=rewrite(bytes.toString("utf8"));
@@ -131,9 +180,34 @@ function transform(rel,bytes) {
   }
   if (["staff/sw-staff.js","sw-rh.js","planning-rh/sw.js"].includes(rel)) return Buffer.from(NETWORK_ONLY_SW);
   if (rel==="staff/manifest-staff.json"||rel==="planning-rh/manifest.webmanifest"){
-    const m=JSON.parse(s);m.id=rel.startsWith("staff")?"/staff/b9c-staging":"/planning-rh/b9c-staging";m.name=rel.startsWith("staff")?"iCHEF Staff B9C TEST":"iCHEF Planning B9C TEST";m.short_name="iCHEF B9C TEST";m.description="Recette privee - donnees fictives";return Buffer.from(JSON.stringify(m,null,2));
+    const m=JSON.parse(s);m.id=rel.startsWith("staff")?"/staff/b9c-staging":"/planning-rh/b9c-staging";m.name=rel.startsWith("staff")?"iCHEF Staff B9C TEST":"iCHEF Planning B9C TEST";m.short_name="iCHEF B9C TEST";m.description="Recette privee - donnees fictives";if(rel==="staff/manifest-staff.json")m.start_url="/staff/portail-staff.html?tenantID=testenfc&source=pwa&v=341-b9c3";return Buffer.from(JSON.stringify(m,null,2));
   }
-  if (rel==="rh.html"||rel==="staff/portail-staff.html") {
+  if (rel==="staff/portail-staff.html"||rel==="staff/installer-staff.html") {
+    // The root gate protects the manifest, so fetch it with same-origin session credentials.
+    s=replaceOnce(s,'<link rel="manifest" href="/staff/manifest-staff.json?v=341">','<link rel="manifest" href="/staff/manifest-staff.json?v=341-b9c3" crossorigin="use-credentials">',"manifest prive");
+  }
+  if (rel==="staff/portail-staff.html") {
+    s=s.replace(/\r\n/g,"\n");
+    s=replaceOnce(s,"window.addEventListener('beforeinstallprompt',event=>event.preventDefault());","("+b9cStaffInstallSupport.toString()+")();","capture installation B9C");
+    s=replaceOnce(s,"ALLER À LA PAGE D’INSTALLATION","INSTALLER iCHEF STAFF B9C","bouton installation B9C");
+    s=replaceOnce(s,",#staffPwaManualInstructionsV227,#staffPwaInstallActionV227","", "aide installation visible");
+    s=replaceOnce(s,"<small>Une PWA s'installe depuis le navigateur : aucun fichier APK n'est téléchargé. Si l'application est déjà installée, ouvrez son icône.</small>",
+      '<small>La version B9C est séparée de la production. Aucun APK n’est nécessaire.</small><a style="text-decoration:underline;color:#f0cf8b" href="/staff/installer-staff.html?tenantID=testenfc">Ouvrir la page d’installation B9C</a>',"aide B9C");
+    s=replaceOnce(s,"Invitation reçue. Utilisez la page officielle d’installation, puis ouvrez iCHEF Staff depuis son icône pour activer votre compte.","Invitation reçue. Installez iCHEF Staff B9C, puis ouvrez son icône dédiée pour activer votre compte.","invite B9C");
+    s=replaceOnce(s,"Ouvrez iCHEF Staff depuis son icône. Si nécessaire, rendez-vous sur la page officielle d’installation.","Installez l’application de test B9C. Si elle est déjà installée, ouvrez son icône dédiée.","notice B9C");
+    const from="document.getElementById('staffPwaRequiredInstall')?.addEventListener('click',()=>{";
+    const end="location.assign(url.href);\n});";
+    const start=s.indexOf(from),finish=s.indexOf(end,start);
+    must(start>=0&&finish>start&&s.lastIndexOf(from)===start,"Ancre clic installation absente");
+    const original=s.slice(start,finish+end.length);
+    must(original.includes("new URL('/staff/installer-staff.html',location.href)"),"Ancre clic installation inattendue");
+    s=s.slice(0,start)+"document.getElementById('staffPwaRequiredInstall')?.addEventListener('click',()=>window.__b9cInstallStaff());"+s.slice(finish+end.length);
+  }
+  if(rel==="staff/installer-staff.html"){
+    s=replaceOnce(s,'<details class="install-help" id="native-apk-details">','<details class="install-help" id="native-apk-details" style="display:none!important" hidden>',"APK hors banc");
+    s=replaceOnce(s,"<title>Installer iCHEF Collaborateur · iCHEF OS</title>","<title>Installer iCHEF Staff B9C TEST</title>","titre installation B9C");
+  }
+  if (rel==="rh.html"||rel==="staff/portail-staff.html"||rel==="staff/installer-staff.html") {
     // Keep visual workflow, visibly identify staging; never redirect to original production.
     s=s.replace(/<body\b([^>]*)>/i,(_,attrs)=>'<body'+attrs+'><div style="position:fixed;z-index:2147483647;top:0;right:0;background:#f9c74f;color:#151515;padding:3px 8px;font:700 11px system-ui;pointer-events:none">B9C TEST - DONNEES FICTIVES</div>');
   }
@@ -509,6 +583,74 @@ async function selftest(){
       assert.equal(a.punches.length,2);assert.equal(b.punches.length,2);
       assert.equal(a.corrections.length,1);assert.equal(b.corrections.length,0);
       assert(!JSON.stringify(b).includes("Correction fictive Alice"));
+    });
+    test("PWA : manifeste authentifie, origine et identite B9C fixes",()=>{
+      const read=rel=>fs.readFileSync(path.join(tmp,rel),"utf8");
+      const manifest=JSON.parse(read("staff/manifest-staff.json"));
+      assert.equal(manifest.id,"/staff/b9c-staging");
+      assert.equal(manifest.name,"iCHEF Staff B9C TEST");
+      const start=new URL(manifest.start_url,ORIGIN);
+      assert.equal(start.origin,ORIGIN);assert(start.pathname.startsWith(manifest.scope));
+      assert.equal(start.searchParams.get("tenantID"),FIXTURE_TENANT);assert.equal(start.searchParams.get("source"),"pwa");
+      for(const file of ["staff/portail-staff.html","staff/installer-staff.html"]){
+        const html=read(file);
+        assert(html.includes('<link rel="manifest" href="/staff/manifest-staff.json?v=341-b9c3" crossorigin="use-credentials">'));
+        assert(html.includes("B9C TEST - DONNEES FICTIVES"));
+      }
+      for(const icon of manifest.icons){const u=new URL(icon.src,ORIGIN);assert.equal(u.origin,ORIGIN);assert(allowedRoute("GET",u.pathname));assert(fs.existsSync(path.join(tmp,u.pathname.slice(1))));}
+      assert.equal(mockHttp("GET","/staff/manifest-staff.json",{}).res.statusCode,403);
+      assert.equal(mockHttp("GET","/staff/manifest-staff.json",{cookie:COOKIE+"="+gate.newCookie()}).next,true);
+      assert(!allowedRoute("GET","/iCHEF-Staff.apk"));
+      const portal=read("staff/portail-staff.html");
+      assert(portal.includes("("+b9cStaffInstallSupport.toString()+")();"));
+      const original=fs.readFileSync(path.join(root,"staff/portail-staff.html"),"utf8").replace(/\r\n/g,"\n");
+      for(const name of ["ichefIsStandalonePwa","ichefStandaloneRequiredForThisDevice","ichefPwaHeaders"]){
+        const m=original.match(new RegExp("function "+name+"\\([^]*?\\n\\}"));assert(m);assert(portal.includes(m[0]),name);
+      }
+      assert(portal.includes("window.__b9cInstallStaff()"));
+    });
+    function mockInstall(){
+      const events={},handlers={},elements=Object.fromEntries(["staffPwaRequiredInstall","staffPwaInstallActionV227","staffPwaManualInstructionsV227"].map(id=>[id,{hidden:true,addEventListener(n,fn){handlers[n]=fn;}}]));
+      const window={addEventListener(n,fn){events[n]=fn;}};
+      const document={getElementById:id=>elements[id],addEventListener(n,fn){events[n]=fn;}};
+      const ctx=require("node:vm").createContext({window,document});
+      const portal=fs.readFileSync(path.join(tmp,"staff/portail-staff.html"),"utf8");
+      require("node:vm").runInContext("("+b9cStaffInstallSupport.toString()+")();",ctx);
+      const click=portal.match(/document\.getElementById\('staffPwaRequiredInstall'\)\?\.addEventListener\('click',\(\)=>window\.__b9cInstallStaff\(\)\);/);
+      assert(click);require("node:vm").runInContext(click[0],ctx);events.DOMContentLoaded();
+      return {events,elements,click:()=>handlers.click()};
+    }
+    async function asyncUiTest(label,f){await f();n++;console.log("OK",label);}
+    await asyncUiTest("installation native declenchee exactement au clic, confirmation respectee",async()=>{
+      const m=mockInstall();let prevented=0,prompts=0;
+      m.events.beforeinstallprompt({preventDefault(){prevented++;},prompt(){prompts++;return Promise.resolve({outcome:"accepted"});}});
+      assert.equal(prevented,1);assert.equal(prompts,0);
+      assert.equal(m.elements.staffPwaRequiredInstall.textContent,"INSTALLER iCHEF STAFF B9C");
+      await m.click();assert.equal(prompts,1);assert(m.elements.staffPwaRequiredInstall.disabled);
+      assert(m.elements.staffPwaInstallActionV227.textContent.includes("Installation acceptée"));
+      await m.click();assert.equal(prompts,1);m.events.appinstalled();
+      assert.equal(m.elements.staffPwaRequiredInstall.textContent,"APPLICATION B9C INSTALLÉE");
+    });
+    await asyncUiTest("sans invite native : aide locale, pas de faux succes",async()=>{
+      const m=mockInstall();await m.click();
+      assert(!m.elements.staffPwaManualInstructionsV227.hidden);
+      assert(m.elements.staffPwaInstallActionV227.textContent.includes("ne propose pas encore"));
+      assert(!m.elements.staffPwaRequiredInstall.disabled);
+    });
+    await asyncUiTest("refus de l'utilisateur : aucun nouveau prompt automatique, nouvel evenement possible",async()=>{
+      const m=mockInstall();let prompts=0;
+      m.events.beforeinstallprompt({preventDefault(){},prompt(){prompts++;return Promise.resolve(undefined);},userChoice:Promise.resolve({outcome:"dismissed"})});
+      await m.click();assert.equal(prompts,1);assert(!m.elements.staffPwaRequiredInstall.disabled);assert(!m.elements.staffPwaManualInstructionsV227.hidden);
+      await m.click();assert.equal(prompts,1);
+      m.events.beforeinstallprompt({preventDefault(){},prompt(){prompts++;return Promise.resolve({outcome:"accepted"});}});
+      await m.click();assert.equal(prompts,2);
+    });
+    await asyncUiTest("double clic et erreur du navigateur : protection et aide",async()=>{
+      const m=mockInstall();let prompts=0,fail;
+      m.events.beforeinstallprompt({preventDefault(){},prompt(){prompts++;return new Promise((_,reject)=>fail=reject);}});
+      const first=m.click();await m.click();assert.equal(prompts,1);
+      fail(new Error("mock browser refusal"));await first;
+      assert(!m.elements.staffPwaRequiredInstall.disabled);assert(!m.elements.staffPwaManualInstructionsV227.hidden);
     });
     // Simulate exact Mongo operations, no network / mongoose load during build.
     class TestObjectId{constructor(id){assert(/^[a-f0-9]{24}$/.test(id));this.id=id;}}
